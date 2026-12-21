@@ -120,6 +120,76 @@ pub struct Theme {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum VarValue {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+}
+
+impl Default for VarValue {
+    fn default() -> Self {
+        Self::Bool(false)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompareOp {
+    #[default]
+    Eq,
+    Ne,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+impl CompareOp {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Gt => ">",
+            Self::Gte => ">=",
+            Self::Lt => "<",
+            Self::Lte => "<=",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct Condition {
+    pub var: String,
+    #[serde(default)]
+    pub op: CompareOp,
+    pub value: VarValue,
+}
+
+impl Condition {
+    pub fn evaluate(&self, vars: &BTreeMap<String, VarValue>) -> bool {
+        let fallback = match &self.value {
+            VarValue::Bool(_) => VarValue::Bool(false),
+            VarValue::Int(_) => VarValue::Int(0),
+            VarValue::Text(_) => VarValue::Text(String::new()),
+        };
+        let actual = vars.get(self.var.trim()).unwrap_or(&fallback);
+        match (actual, &self.value, self.op) {
+            (a, b, CompareOp::Eq) => a == b,
+            (a, b, CompareOp::Ne) => a != b,
+            (VarValue::Int(a), VarValue::Int(b), CompareOp::Gt) => a > b,
+            (VarValue::Int(a), VarValue::Int(b), CompareOp::Gte) => a >= b,
+            (VarValue::Int(a), VarValue::Int(b), CompareOp::Lt) => a < b,
+            (VarValue::Int(a), VarValue::Int(b), CompareOp::Lte) => a <= b,
+            (VarValue::Text(a), VarValue::Text(b), CompareOp::Gt) => a > b,
+            (VarValue::Text(a), VarValue::Text(b), CompareOp::Gte) => a >= b,
+            (VarValue::Text(a), VarValue::Text(b), CompareOp::Lt) => a < b,
+            (VarValue::Text(a), VarValue::Text(b), CompareOp::Lte) => a <= b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum Action {
     SetBackground { image_path: String },
     ShowCharacter {
@@ -137,12 +207,17 @@ pub enum Action {
     Jump { target_label: String },
     Choice { question: String, options: Vec<ChoiceOption> },
     LoadChapter { chapter_path: String },
+    SetVar { name: String, value: VarValue },
+    AddVar { name: String, delta: i64 },
+    JumpIf { condition: Condition, target_label: String },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ChoiceOption {
     pub text: String,
     pub target_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Condition>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -164,6 +239,8 @@ pub struct SaveState {
     pub current_bgm: Option<String>,
     #[serde(default)]
     pub waiting_for_choice: Option<(String, Vec<ChoiceOption>)>,
+    #[serde(default)]
+    pub variables: BTreeMap<String, VarValue>,
 }
 
 #[cfg(test)]
@@ -212,15 +289,52 @@ mod tests {
                     options: vec![ChoiceOption {
                         text: "Ja".to_string(),
                         target_label: "lbl".to_string(),
+                        condition: Some(Condition {
+                            var: "met_alice".to_string(),
+                            op: CompareOp::Eq,
+                            value: VarValue::Bool(true),
+                        }),
                     }],
                 },
                 Action::LoadChapter { chapter_path: "chapter_2.json".to_string() },
+                Action::SetVar { name: "met_alice".to_string(), value: VarValue::Bool(true) },
+                Action::AddVar { name: "trust".to_string(), delta: 2 },
+                Action::JumpIf {
+                    condition: Condition {
+                        var: "trust".to_string(),
+                        op: CompareOp::Gte,
+                        value: VarValue::Int(2),
+                    },
+                    target_label: "lbl".to_string(),
+                },
             ],
         };
 
         let json = serde_json::to_string(&chapter).expect("serialize chapter");
         let back: Chapter = serde_json::from_str(&json).expect("deserialize chapter");
         assert_eq!(back, chapter);
+    }
+
+    #[test]
+    fn test_var_value_and_condition_evaluate() {
+        let mut vars = BTreeMap::new();
+        // Missing var defaults
+        assert!(Condition { var: "flag".into(), op: CompareOp::Eq, value: VarValue::Bool(false) }.evaluate(&vars));
+        assert!(Condition { var: "score".into(), op: CompareOp::Eq, value: VarValue::Int(0) }.evaluate(&vars));
+        assert!(Condition { var: "name".into(), op: CompareOp::Eq, value: VarValue::Text(String::new()) }.evaluate(&vars));
+
+        vars.insert("flag".into(), VarValue::Bool(true));
+        vars.insert("score".into(), VarValue::Int(5));
+        vars.insert("rank".into(), VarValue::Text("b".into()));
+
+        assert!(Condition { var: "flag".into(), op: CompareOp::Ne, value: VarValue::Bool(false) }.evaluate(&vars));
+        assert!(!Condition { var: "flag".into(), op: CompareOp::Gt, value: VarValue::Bool(false) }.evaluate(&vars));
+        assert!(Condition { var: "score".into(), op: CompareOp::Gt, value: VarValue::Int(4) }.evaluate(&vars));
+        assert!(Condition { var: "score".into(), op: CompareOp::Gte, value: VarValue::Int(5) }.evaluate(&vars));
+        assert!(Condition { var: "score".into(), op: CompareOp::Lt, value: VarValue::Int(6) }.evaluate(&vars));
+        assert!(Condition { var: "score".into(), op: CompareOp::Lte, value: VarValue::Int(5) }.evaluate(&vars));
+        assert!(Condition { var: "rank".into(), op: CompareOp::Gt, value: VarValue::Text("a".into()) }.evaluate(&vars));
+        assert!(!Condition { var: "score".into(), op: CompareOp::Gt, value: VarValue::Text("1".into()) }.evaluate(&vars));
     }
 
     #[test]

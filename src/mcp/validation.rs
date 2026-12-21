@@ -139,6 +139,15 @@ pub fn validate_chapter_data_with_project(
                     });
                 }
                 for opt in options {
+                    if let Some(cond) = &opt.condition
+                        && cond.var.trim().is_empty()
+                    {
+                        issues.push(ValidationIssue {
+                            severity: "warning".to_string(),
+                            action_index: Some(idx),
+                            message: format!("Aktion #{}: Choice-Option '{}' hat eine Bedingung mit leerem Variablennamen.", idx, opt.text),
+                        });
+                    }
                     choice_targets.push((question.clone(), opt.target_label.clone(), idx));
                 }
             }
@@ -281,6 +290,35 @@ pub fn validate_chapter_data_with_project(
                     check_asset_exists(chapter_path, Some(idx), "Folgekapitel", base_dir, &mut issues);
                 }
             }
+            Action::SetVar { name, .. } => {
+                if name.trim().is_empty() {
+                    issues.push(ValidationIssue {
+                        severity: "warning".to_string(),
+                        action_index: Some(idx),
+                        message: format!("Aktion #{}: SetVar Variablenname ist leer.", idx),
+                    });
+                }
+            }
+            Action::AddVar { name, .. } => {
+                if name.trim().is_empty() {
+                    issues.push(ValidationIssue {
+                        severity: "warning".to_string(),
+                        action_index: Some(idx),
+                        message: format!("Aktion #{}: AddVar Variablenname ist leer.", idx),
+                    });
+                }
+            }
+            Action::JumpIf { condition, target_label } => {
+                jumps_count += 1;
+                if condition.var.trim().is_empty() {
+                    issues.push(ValidationIssue {
+                        severity: "warning".to_string(),
+                        action_index: Some(idx),
+                        message: format!("Aktion #{}: JumpIf Bedingungs-Variable ist leer.", idx),
+                    });
+                }
+                jump_targets.push((target_label.clone(), idx));
+            }
         }
     }
 
@@ -358,7 +396,10 @@ pub fn validate_chapter_data_with_project(
                 break;
             }
             match &chapter.actions[cursor] {
-                Action::Dialogue { .. } | Action::Choice { .. } | Action::LoadChapter { .. } => break,
+                Action::Dialogue { .. }
+                | Action::Choice { .. }
+                | Action::LoadChapter { .. }
+                | Action::JumpIf { .. } => break,
                 Action::Jump { target_label } => {
                     if let Some(&target_idx) = defined_labels.get(target_label) {
                         cursor = target_idx;
@@ -523,6 +564,7 @@ mod tests {
                         ChoiceOption {
                             text: "Nach links gehen".to_string(),
                             target_label: "left".to_string(),
+                            condition: None,
                         },
                     ],
                 },
@@ -809,5 +851,44 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.severity == "warning" && i.message.contains("Folgekapitel")));
+    }
+
+    #[test]
+    fn test_jump_if_and_var_validation() {
+        use crate::models::{CompareOp, Condition, VarValue};
+
+        let chapter = Chapter {
+            title: "VarsVal".to_string(),
+            theme: None,
+            actions: vec![
+                Action::SetVar { name: "".to_string(), value: VarValue::Bool(true) },
+                Action::AddVar { name: "   ".to_string(), delta: 1 },
+                Action::Label { name: "loop_top".to_string() },
+                Action::AddVar { name: "n".to_string(), delta: 1 },
+                Action::JumpIf {
+                    condition: Condition {
+                        var: "n".to_string(),
+                        op: CompareOp::Lt,
+                        value: VarValue::Int(3),
+                    },
+                    target_label: "loop_top".to_string(),
+                },
+                Action::JumpIf {
+                    condition: Condition {
+                        var: "".to_string(),
+                        op: CompareOp::Eq,
+                        value: VarValue::Bool(true),
+                    },
+                    target_label: "nonexistent".to_string(),
+                },
+            ],
+        };
+
+        let res = validate_chapter_data(&chapter, None);
+        assert!(!res.valid);
+        assert_eq!(res.errors_count, 1); // only nonexistent target, NOT conditional loop
+        assert!(res.issues.iter().any(|i| i.message.contains("SetVar Variablenname")));
+        assert!(res.issues.iter().any(|i| i.message.contains("AddVar Variablenname")));
+        assert!(res.issues.iter().any(|i| i.message.contains("JumpIf Bedingungs-Variable")));
     }
 }

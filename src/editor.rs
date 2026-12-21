@@ -1,13 +1,23 @@
 use eframe::egui;
-use crate::models::{Chapter, Action, Theme, ChoiceOption, AspectRatio};
+use crate::mcp::validation::{validate_chapter_data_with_project, ValidationResult};
+use crate::models::{Chapter, Action, Theme, ChoiceOption, AspectRatio, CompareOp, Condition, ProjectManifest, VarValue};
 use crate::settings::Settings;
 use std::path::PathBuf;
 use std::collections::HashMap;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
+const MAX_UNDO_STEPS: usize = 50;
+
 pub struct VnEditor {
     pub chapter: Chapter,
     last_saved_chapter: Chapter,
+    snapshot_chapter: Chapter,
+    undo_stack: Vec<Chapter>,
+    redo_stack: Vec<Chapter>,
+    cached_validation_chapter: Option<Chapter>,
+    cached_validation: Option<ValidationResult>,
+    show_validation_panel: bool,
+    pub pending_play_from: Option<usize>,
     pub collapsed_states: Vec<bool>,
     pub selected_action: Option<usize>,
     pub error_message: Option<String>,
@@ -34,7 +44,14 @@ impl VnEditor {
         };
         Self {
             chapter: empty_chapter.clone(),
-            last_saved_chapter: empty_chapter,
+            last_saved_chapter: empty_chapter.clone(),
+            snapshot_chapter: empty_chapter,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            cached_validation_chapter: None,
+            cached_validation: None,
+            show_validation_panel: false,
+            pending_play_from: None,
             collapsed_states: vec![],
             selected_action: None,
             error_message: None,
@@ -48,12 +65,133 @@ impl VnEditor {
         let mut editor = Self::new();
         editor.collapsed_states = vec![false; chapter.actions.len()];
         editor.last_saved_chapter = chapter.clone();
+        editor.snapshot_chapter = chapter.clone();
         editor.chapter = chapter;
         editor
     }
 
     pub fn is_dirty(&self) -> bool {
         self.chapter != self.last_saved_chapter
+    }
+
+    pub fn push_undo_snapshot(&mut self, previous: Chapter) {
+        if previous == self.chapter {
+            return;
+        }
+        self.undo_stack.push(previous);
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            let excess = self.undo_stack.len() - MAX_UNDO_STEPS;
+            self.undo_stack.drain(0..excess);
+        }
+        self.redo_stack.clear();
+        self.snapshot_chapter = self.chapter.clone();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some(prev) = self.undo_stack.pop() {
+            let current = std::mem::replace(&mut self.chapter, prev);
+            self.redo_stack.push(current);
+            self.snapshot_chapter = self.chapter.clone();
+            self.collapsed_states.resize(self.chapter.actions.len(), false);
+            if let Some(sel) = self.selected_action
+                && sel >= self.chapter.actions.len()
+            {
+                self.selected_action = self.chapter.actions.len().checked_sub(1);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some(next) = self.redo_stack.pop() {
+            let current = std::mem::replace(&mut self.chapter, next);
+            self.undo_stack.push(current);
+            self.snapshot_chapter = self.chapter.clone();
+            self.collapsed_states.resize(self.chapter.actions.len(), false);
+            if let Some(sel) = self.selected_action
+                && sel >= self.chapter.actions.len()
+            {
+                self.selected_action = self.chapter.actions.len().checked_sub(1);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refresh_validation_cache(&mut self, project: Option<&ProjectManifest>) {
+        if self.cached_validation_chapter.as_ref() != Some(&self.chapter) {
+            let result = validate_chapter_data_with_project(
+                &self.chapter,
+                Some(std::path::Path::new(".")),
+                project,
+            );
+            self.cached_validation_chapter = Some(self.chapter.clone());
+            self.cached_validation = Some(result);
+        }
+    }
+
+    fn edit_var_value(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, value: &mut VarValue) {
+        let current_kind = match value {
+            VarValue::Bool(_) => "Bool",
+            VarValue::Int(_) => "Int",
+            VarValue::Text(_) => "Text",
+        };
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(current_kind)
+            .width(65.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(matches!(value, VarValue::Bool(_)), "Bool").clicked()
+                    && !matches!(value, VarValue::Bool(_))
+                {
+                    *value = VarValue::Bool(false);
+                }
+                if ui.selectable_label(matches!(value, VarValue::Int(_)), "Int").clicked()
+                    && !matches!(value, VarValue::Int(_))
+                {
+                    *value = VarValue::Int(0);
+                }
+                if ui.selectable_label(matches!(value, VarValue::Text(_)), "Text").clicked()
+                    && !matches!(value, VarValue::Text(_))
+                {
+                    *value = VarValue::Text(String::new());
+                }
+            });
+
+        match value {
+            VarValue::Bool(b) => {
+                ui.checkbox(b, "");
+            }
+            VarValue::Int(n) => {
+                ui.add(egui::DragValue::new(n));
+            }
+            VarValue::Text(s) => {
+                ui.add(egui::TextEdit::singleline(s).desired_width(120.0));
+            }
+        }
+    }
+
+    fn edit_condition(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + Copy, cond: &mut Condition) {
+        ui.label("Wenn:");
+        ui.add(egui::TextEdit::singleline(&mut cond.var).desired_width(90.0).hint_text("var"));
+        egui::ComboBox::from_id_salt((id_salt, "op"))
+            .selected_text(cond.op.as_str())
+            .width(48.0)
+            .show_ui(ui, |ui| {
+                for op in [
+                    CompareOp::Eq,
+                    CompareOp::Ne,
+                    CompareOp::Gt,
+                    CompareOp::Gte,
+                    CompareOp::Lt,
+                    CompareOp::Lte,
+                ] {
+                    ui.selectable_value(&mut cond.op, op, op.as_str());
+                }
+            });
+        Self::edit_var_value(ui, (id_salt, "val"), &mut cond.value);
     }
 
     fn color_edit(ui: &mut egui::Ui, label: &str, color_opt: &mut Option<[u8; 4]>) {
@@ -285,8 +423,12 @@ impl VnEditor {
 }
 
 impl VnEditor {
-    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &Settings) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &Settings, project: Option<&ProjectManifest>) {
+        self.refresh_validation_cache(project);
+
         let mut trigger_save = false;
+        let mut trigger_undo = false;
+        let mut trigger_redo = false;
         let mut trigger_add_bg = false;
         let mut trigger_add_char = false;
         let mut trigger_add_hide_char = false;
@@ -308,6 +450,14 @@ impl VnEditor {
             trigger_save = true;
         }
         if !typing {
+            let (u, r) = ui.ctx().input(|i| {
+                let cmd = i.modifiers.ctrl || i.modifiers.command;
+                let z = i.key_pressed(egui::Key::Z);
+                let y = i.key_pressed(egui::Key::Y);
+                (cmd && z && !i.modifiers.shift, (cmd && y) || (cmd && z && i.modifiers.shift))
+            });
+            trigger_undo = u;
+            trigger_redo = r;
             if binds.editor_add_bg.is_pressed(ui) { trigger_add_bg = true; }
             if binds.editor_add_char.is_pressed(ui) { trigger_add_char = true; }
             if binds.editor_add_hide_char.is_pressed(ui) { trigger_add_hide_char = true; }
@@ -324,7 +474,29 @@ impl VnEditor {
             if binds.editor_delete_action.is_pressed(ui) { trigger_delete = true; }
         }
 
-        let VnEditor { chapter, last_saved_chapter, collapsed_states, selected_action, error_message, _audio_stream, audio_player, audio_durations } = self;
+        let can_undo = !self.undo_stack.is_empty();
+        let can_redo = !self.redo_stack.is_empty();
+        let mut did_load = false;
+        let mut structural_edit = false;
+        let mut action_to_duplicate: Option<usize> = None;
+
+        let VnEditor {
+            chapter,
+            last_saved_chapter,
+            snapshot_chapter,
+            undo_stack,
+            redo_stack,
+            cached_validation_chapter,
+            cached_validation,
+            show_validation_panel,
+            pending_play_from,
+            collapsed_states,
+            selected_action,
+            error_message,
+            _audio_stream,
+            audio_player,
+            audio_durations,
+        } = self;
 
         if let Some(err) = error_message {
             let mut close = false;
@@ -391,6 +563,9 @@ impl VnEditor {
                                 Action::Jump { .. } => {},
                                 Action::Choice { .. } => {},
                                 Action::LoadChapter { .. } => {},
+                                Action::SetVar { .. } => {},
+                                Action::AddVar { .. } => {},
+                                Action::JumpIf { .. } => {},
                                 Action::Dialogue { audio_path, .. } => Self::process_optional_asset_path(audio_path, "assets/audio/voices"),
                                 Action::PlayMusic { audio_path } => Self::process_asset_path(audio_path, "assets/audio/music"),
                                 Action::PlaySound { audio_path } => Self::process_asset_path(audio_path, "assets/audio/sfx"),
@@ -419,10 +594,15 @@ impl VnEditor {
                             Ok(s) => match serde_json::from_str::<Chapter>(&s) {
                                 Ok(loaded) => {
                                     *chapter = loaded.clone();
-                                    *last_saved_chapter = loaded;
+                                    *last_saved_chapter = loaded.clone();
+                                    *snapshot_chapter = loaded;
+                                    undo_stack.clear();
+                                    redo_stack.clear();
+                                    *cached_validation_chapter = None;
                                     *collapsed_states = vec![false; chapter.actions.len()];
                                     *selected_action = None;
                                     audio_durations.clear();
+                                    did_load = true;
                                 }
                                 Err(e) => {
                                     *error_message = Some(format!("Fehler beim Parsen der Datei '{}':\n\n{}", path.display(), e));
@@ -433,12 +613,82 @@ impl VnEditor {
                             }
                         }
                     }
+
+                ui.separator();
+                if ui.add_enabled(can_undo, egui::Button::new("↩ Undo")).clicked() {
+                    trigger_undo = true;
+                }
+                if ui.add_enabled(can_redo, egui::Button::new("↪ Redo")).clicked() {
+                    trigger_redo = true;
+                }
+                ui.separator();
+                if ui.button("▶ Kapitel testen").clicked() {
+                    *pending_play_from = Some(0);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (errs, warns) = cached_validation
+                        .as_ref()
+                        .map(|v| (v.errors_count, v.warnings_count))
+                        .unwrap_or((0, 0));
+                    let val_label = if errs == 0 && warns == 0 {
+                        egui::RichText::new("✅ Gültig").color(egui::Color32::LIGHT_GREEN)
+                    } else if errs > 0 {
+                        egui::RichText::new(format!("❌ {} · ⚠ {}", errs, warns)).color(egui::Color32::LIGHT_RED)
+                    } else {
+                        egui::RichText::new(format!("⚠ {}", warns)).color(egui::Color32::YELLOW)
+                    };
+                    if ui.selectable_label(*show_validation_panel, val_label).clicked() {
+                        *show_validation_panel = !*show_validation_panel;
+                    }
+                });
             });
         });
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
             ui.heading("Visual Novel Editor");
             ui.separator();
+
+            if *show_validation_panel
+                && let Some(val) = cached_validation.as_ref()
+            {
+                egui::Frame::default()
+                    .fill(egui::Color32::from_rgb(28, 30, 38))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(90)))
+                    .corner_radius(6.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(format!(
+                            "Validierung: {} Fehler, {} Warnungen, {} Dialoge, {} Wörter",
+                            val.errors_count, val.warnings_count, val.stats.dialogue_count, val.stats.total_words
+                        )).strong());
+                        if val.issues.is_empty() {
+                            ui.label(egui::RichText::new("Keine Probleme gefunden.").color(egui::Color32::LIGHT_GREEN));
+                        } else {
+                            egui::ScrollArea::vertical().id_salt("val_issues_scroll").max_height(140.0).show(ui, |ui| {
+                                for issue in &val.issues {
+                                    let (icon, color) = match issue.severity.as_str() {
+                                        "error" => ("❌", egui::Color32::LIGHT_RED),
+                                        "warning" => ("⚠", egui::Color32::YELLOW),
+                                        _ => ("ℹ", egui::Color32::LIGHT_BLUE),
+                                    };
+                                    let text = egui::RichText::new(format!("{} {}", icon, issue.message)).color(color);
+                                    if let Some(idx) = issue.action_index {
+                                        if ui.selectable_label(false, text).clicked() && idx < chapter.actions.len() {
+                                            *selected_action = Some(idx);
+                                            if idx < collapsed_states.len() {
+                                                collapsed_states[idx] = false;
+                                            }
+                                        }
+                                    } else {
+                                        ui.label(text);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                ui.add_space(8.0);
+            }
 
             ui.horizontal(|ui| {
                 ui.label("Kapitel Titel:");
@@ -531,8 +781,17 @@ impl VnEditor {
                 if ui.button("↪ Jump").clicked() || trigger_add_jump { added_action = Some(Action::Jump { target_label: String::new() }); }
                 if ui.button("❓ Choice").clicked() || trigger_add_choice { added_action = Some(Action::Choice { question: String::new(), options: vec![] }); }
                 if ui.button("📖 Kapitel").clicked() { added_action = Some(Action::LoadChapter { chapter_path: String::new() }); }
+                if ui.button("🚩 SetVar").clicked() { added_action = Some(Action::SetVar { name: String::new(), value: VarValue::Bool(true) }); }
+                if ui.button("➕ AddVar").clicked() { added_action = Some(Action::AddVar { name: String::new(), delta: 1 }); }
+                if ui.button("🔀 JumpIf").clicked() {
+                    added_action = Some(Action::JumpIf {
+                        condition: Condition { var: String::new(), op: CompareOp::Eq, value: VarValue::Bool(true) },
+                        target_label: String::new(),
+                    });
+                }
                 
                 if let Some(act) = added_action {
+                    structural_edit = true;
                     if let Some(sel) = selected_action {
                         chapter.actions.insert(*sel + 1, act);
                         collapsed_states.insert(*sel + 1, false);
@@ -569,9 +828,19 @@ impl VnEditor {
                     ui.push_id(index, |ui| {
                         let is_collapsed = collapsed_states[index];
                         let is_selected = Some(index) == *selected_action;
+                        let action_issues: Vec<_> = cached_validation
+                            .as_ref()
+                            .map(|v| v.issues.iter().filter(|i| i.action_index == Some(index)).collect())
+                            .unwrap_or_default();
+                        let has_err = action_issues.iter().any(|i| i.severity == "error");
+                        let has_warn = action_issues.iter().any(|i| i.severity == "warning");
                         
-                        let frame_stroke = if is_selected {
+                        let frame_stroke = if has_err {
+                            egui::Stroke::new(2.0, egui::Color32::LIGHT_RED)
+                        } else if is_selected {
                             egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 200, 255))
+                        } else if has_warn {
+                            egui::Stroke::new(1.5, egui::Color32::YELLOW)
                         } else {
                             egui::Stroke::new(1.0, egui::Color32::from_gray(80))
                         };
@@ -595,9 +864,29 @@ impl VnEditor {
                                         Action::Jump { .. } => ui.label("↪ Jump"),
                                         Action::Choice { .. } => ui.label("❓ Entscheidung"),
                                         Action::LoadChapter { .. } => ui.label("📖 Folgekapitel"),
+                                        Action::SetVar { .. } => ui.label("🚩 Variable setzen"),
+                                        Action::AddVar { .. } => ui.label("➕ Variable ändern"),
+                                        Action::JumpIf { .. } => ui.label("🔀 Bedingter Sprung"),
                                     };
+                                    if !action_issues.is_empty() {
+                                        let badge = if has_err {
+                                            egui::RichText::new(format!("❌ {}", action_issues.len())).color(egui::Color32::LIGHT_RED)
+                                        } else if has_warn {
+                                            egui::RichText::new(format!("⚠ {}", action_issues.len())).color(egui::Color32::YELLOW)
+                                        } else {
+                                            egui::RichText::new(format!("ℹ {}", action_issues.len())).color(egui::Color32::LIGHT_BLUE)
+                                        };
+                                        let tooltip = action_issues
+                                            .iter()
+                                            .map(|i| i.message.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        ui.label(badge).on_hover_text(tooltip);
+                                    }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.button("❌").clicked() { action_to_delete = Some(index); }
+                                        if ui.button("❌").on_hover_text("Aktion löschen").clicked() { action_to_delete = Some(index); }
+                                        if ui.button("📋").on_hover_text("Aktion duplizieren").clicked() { action_to_duplicate = Some(index); }
+                                        if ui.button("▶").on_hover_text("Ab dieser Aktion testen").clicked() { *pending_play_from = Some(index); }
                                         if index < chapter.actions.len() - 1 && ui.button("⬇").clicked() { action_to_swap = Some((index, index+1)); }
                                         if index > 0 && ui.button("⬆").clicked() { action_to_swap = Some((index, index-1)); }
                                     });
@@ -653,10 +942,27 @@ impl VnEditor {
                                                     }
                                                     if ui.button("❌").clicked() { to_remove = Some(idx); }
                                                 });
+                                                ui.horizontal(|ui| {
+                                                    if let Some(cond) = &mut opt.condition {
+                                                        Self::edit_condition(ui, ("choice_cond", index, idx), cond);
+                                                        if ui.button("🗑 Bed.").clicked() {
+                                                            opt.condition = None;
+                                                            structural_edit = true;
+                                                        }
+                                                    } else if ui.button("+ Bedingung").clicked() {
+                                                        opt.condition = Some(Condition {
+                                                            var: String::new(),
+                                                            op: CompareOp::Eq,
+                                                            value: VarValue::Bool(true),
+                                                        });
+                                                        structural_edit = true;
+                                                    }
+                                                });
                                             }
-                                            if let Some(idx) = to_remove { options.remove(idx); }
+                                            if let Some(idx) = to_remove { options.remove(idx); structural_edit = true; }
                                             if ui.button("➕ Antwort hinzufügen").clicked() {
-                                                options.push(ChoiceOption { text: String::new(), target_label: String::new() });
+                                                options.push(ChoiceOption { text: String::new(), target_label: String::new(), condition: None });
+                                                structural_edit = true;
                                             }
                                         }
                                         Action::Dialogue { speaker_name, text, audio_path } => {
@@ -687,6 +993,41 @@ impl VnEditor {
                                                 }
                                             });
                                         }
+                                        Action::SetVar { name, value } => {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Variable:");
+                                                ui.text_edit_singleline(name);
+                                                ui.label("=");
+                                                Self::edit_var_value(ui, ("setvar", index), value);
+                                            });
+                                        }
+                                        Action::AddVar { name, delta } => {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Variable:");
+                                                ui.text_edit_singleline(name);
+                                                ui.label("+=");
+                                                ui.add(egui::DragValue::new(delta));
+                                            });
+                                        }
+                                        Action::JumpIf { condition, target_label } => {
+                                            ui.horizontal(|ui| {
+                                                Self::edit_condition(ui, ("jumpif", index), condition);
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("➡ Ziel-Label:");
+                                                ui.text_edit_singleline(target_label);
+                                                if !existing_labels.is_empty() {
+                                                    let current = if target_label.trim().is_empty() { "Label wählen..." } else { target_label.as_str() };
+                                                    egui::ComboBox::from_id_salt(format!("jumpif_combo_{}", index))
+                                                        .selected_text(current)
+                                                        .show_ui(ui, |ui| {
+                                                            for lbl in &existing_labels {
+                                                                ui.selectable_value(target_label, lbl.clone(), lbl);
+                                                            }
+                                                        });
+                                                }
+                                            });
+                                        }
                                     }
                                 }
                             });
@@ -705,6 +1046,15 @@ impl VnEditor {
                 collapsed_states.swap(i, j); 
                 if Some(i) == *selected_action { *selected_action = Some(j); }
                 else if Some(j) == *selected_action { *selected_action = Some(i); }
+                structural_edit = true;
+            }
+            if let Some(idx) = action_to_duplicate {
+                let cloned = chapter.actions[idx].clone();
+                let is_col = collapsed_states[idx];
+                chapter.actions.insert(idx + 1, cloned);
+                collapsed_states.insert(idx + 1, is_col);
+                *selected_action = Some(idx + 1);
+                structural_edit = true;
             }
             if let Some(idx) = action_to_delete { 
                 chapter.actions.remove(idx); 
@@ -712,8 +1062,20 @@ impl VnEditor {
                 if Some(idx) == *selected_action { *selected_action = None; }
                 else if let Some(sel) = selected_action
                     && *sel > idx { *sel -= 1; }
+                structural_edit = true;
             }
         });
+
+        if !did_load {
+            if trigger_undo {
+                self.undo();
+            } else if trigger_redo {
+                self.redo();
+            } else if structural_edit || (!typing && self.chapter != self.snapshot_chapter) {
+                let prev = self.snapshot_chapter.clone();
+                self.push_undo_snapshot(prev);
+            }
+        }
     }
 }
 
@@ -791,5 +1153,39 @@ mod tests {
         assert_eq!(std::fs::read(&path_str).unwrap(), b"new-content");
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_editor_undo_redo_and_stack_clamp() {
+        let mut editor = VnEditor::new();
+        assert!(!editor.undo());
+        assert!(!editor.redo());
+
+        for i in 0..55 {
+            let prev = editor.snapshot_chapter.clone();
+            editor.chapter.title = format!("Titel {}", i);
+            editor.push_undo_snapshot(prev);
+        }
+        assert_eq!(editor.undo_stack.len(), MAX_UNDO_STEPS);
+        assert_eq!(editor.chapter.title, "Titel 54");
+
+        assert!(editor.undo());
+        assert_eq!(editor.chapter.title, "Titel 53");
+        assert!(editor.redo());
+        assert_eq!(editor.chapter.title, "Titel 54");
+    }
+
+    #[test]
+    fn test_editor_validation_cache_detects_broken_jump() {
+        let chapter = Chapter {
+            title: "Broken".to_string(),
+            theme: None,
+            actions: vec![Action::Jump { target_label: "missing_lbl".to_string() }],
+        };
+        let mut editor = VnEditor::with_chapter(chapter);
+        editor.refresh_validation_cache(None);
+        let res = editor.cached_validation.as_ref().expect("validation cached");
+        assert!(!res.valid);
+        assert_eq!(res.errors_count, 1);
     }
 }

@@ -94,6 +94,28 @@ fn theme_json_schema() -> Value {
     })
 }
 
+fn var_value_json_schema() -> Value {
+    json!({
+        "oneOf": [
+            { "type": "boolean" },
+            { "type": "integer" },
+            { "type": "string" }
+        ]
+    })
+}
+
+fn condition_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["var", "value"],
+        "properties": {
+            "var": { "type": "string" },
+            "op": { "type": "string", "enum": ["Eq", "Ne", "Gt", "Gte", "Lt", "Lte"] },
+            "value": var_value_json_schema()
+        }
+    })
+}
+
 fn action_json_schema() -> Value {
     json!({
         "oneOf": [
@@ -230,7 +252,13 @@ fn action_json_schema() -> Value {
                                     "required": ["text", "target_label"],
                                     "properties": {
                                         "text": { "type": "string" },
-                                        "target_label": { "type": "string" }
+                                        "target_label": { "type": "string" },
+                                        "condition": {
+                                            "oneOf": [
+                                                condition_json_schema(),
+                                                { "type": "null" }
+                                            ]
+                                        }
                                     }
                                 }
                             }
@@ -248,6 +276,51 @@ fn action_json_schema() -> Value {
                         "required": ["chapter_path"],
                         "properties": {
                             "chapter_path": { "type": "string" }
+                        }
+                    }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["SetVar"],
+                "additionalProperties": false,
+                "properties": {
+                    "SetVar": {
+                        "type": "object",
+                        "required": ["name", "value"],
+                        "properties": {
+                            "name": { "type": "string" },
+                            "value": var_value_json_schema()
+                        }
+                    }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["AddVar"],
+                "additionalProperties": false,
+                "properties": {
+                    "AddVar": {
+                        "type": "object",
+                        "required": ["name", "delta"],
+                        "properties": {
+                            "name": { "type": "string" },
+                            "delta": { "type": "integer" }
+                        }
+                    }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["JumpIf"],
+                "additionalProperties": false,
+                "properties": {
+                    "JumpIf": {
+                        "type": "object",
+                        "required": ["condition", "target_label"],
+                        "properties": {
+                            "condition": condition_json_schema(),
+                            "target_label": { "type": "string" }
                         }
                     }
                 }
@@ -782,6 +855,18 @@ fn tool_read_chapter(args: &Value) -> CallToolResult {
                 format!("[#{}] Auswahl: \"{}\" [{}]", idx, question, opts.join(", "))
             }
             Action::LoadChapter { chapter_path } => format!("[#{}] Folgekapitel laden: {}", idx, chapter_path),
+            Action::SetVar { name, value } => format!("[#{}] Variable setzen: {} = {:?}", idx, name, value),
+            Action::AddVar { name, delta } => format!("[#{}] Variable ändern: {} += {}", idx, name, delta),
+            Action::JumpIf { condition, target_label } => {
+                format!(
+                    "[#{}] Bedingter Sprung: wenn {} {} {:?} -> {}",
+                    idx,
+                    condition.var,
+                    condition.op.as_str(),
+                    condition.value,
+                    target_label
+                )
+            }
         };
         outline.push(desc);
     }
@@ -1431,6 +1516,37 @@ fn tool_get_story_graph(args: &Value) -> CallToolResult {
                 summary: format!("LoadChapter '{}'", chapter_path),
                 outgoing_targets: vec![],
             }),
+            Action::JumpIf { condition, target_label } => {
+                let mut outgoing = vec![StoryEdge {
+                    label: Some(target_label.clone()),
+                    target_index: label_map.get(target_label.trim()).copied(),
+                    condition_text: Some(format!(
+                        "{} {} {:?}",
+                        condition.var,
+                        condition.op.as_str(),
+                        condition.value
+                    )),
+                }];
+                if idx + 1 < chapter.actions.len() {
+                    outgoing.push(StoryEdge {
+                        label: None,
+                        target_index: Some(idx + 1),
+                        condition_text: Some("else".to_string()),
+                    });
+                }
+                nodes.push(StoryNode {
+                    kind: "jump_if".to_string(),
+                    action_index: idx,
+                    summary: format!(
+                        "JumpIf {} {} {:?} -> '{}'",
+                        condition.var,
+                        condition.op.as_str(),
+                        condition.value,
+                        target_label
+                    ),
+                    outgoing_targets: outgoing,
+                });
+            }
             _ => {}
         }
     }
@@ -1449,6 +1565,14 @@ fn tool_get_story_graph(args: &Value) -> CallToolResult {
             Action::Jump { target_label } => {
                 if let Some(&target_idx) = label_map.get(target_label.trim()) {
                     queue.push_back(target_idx);
+                }
+            }
+            Action::JumpIf { target_label, .. } => {
+                if let Some(&target_idx) = label_map.get(target_label.trim()) {
+                    queue.push_back(target_idx);
+                }
+                if idx + 1 < chapter.actions.len() {
+                    queue.push_back(idx + 1);
                 }
             }
             Action::Choice { options, .. } => {
@@ -1898,20 +2022,20 @@ mod tests {
             let one_of = tool.input_schema["properties"]["actions"]["items"]["oneOf"]
                 .as_array()
                 .expect("actions items must define oneOf");
-            assert_eq!(one_of.len(), 10, "tool={}", tool_name);
+            assert_eq!(one_of.len(), 13, "tool={}", tool_name);
         }
 
         let update_tool = defs.iter().find(|t| t.name == "update_action").expect("update_action exists");
         let update_one_of = update_tool.input_schema["properties"]["action"]["oneOf"]
             .as_array()
             .expect("update_action must define oneOf");
-        assert_eq!(update_one_of.len(), 10);
+        assert_eq!(update_one_of.len(), 13);
 
         let save_tool = defs.iter().find(|t| t.name == "save_chapter").expect("save_chapter exists");
         let save_one_of = save_tool.input_schema["properties"]["chapter"]["properties"]["actions"]["items"]["oneOf"]
             .as_array()
             .expect("save_chapter actions items must define oneOf");
-        assert_eq!(save_one_of.len(), 10);
+        assert_eq!(save_one_of.len(), 13);
     }
 
     #[test]
@@ -2431,5 +2555,37 @@ mod tests {
         let (_, ch) = read_chapter_at(&ch_path).unwrap();
         assert!(matches!(&ch.actions[1], Action::Dialogue { audio_path: Some(p), .. } if p == "assets/test/audio/voice/alice_hello.ogg"));
         assert!(matches!(&ch.actions[2], Action::Dialogue { audio_path: None, .. }));
+    }
+
+    #[test]
+    fn test_story_graph_jump_if_reaches_both_branches() {
+        let dir = TempWorkspaceDir::new("mcp_graph_jump_if");
+        let ch_path = dir.join_rel("branch.json");
+
+        assert!(!tool_create_chapter(&json!({
+            "path": ch_path,
+            "title": "CondGraph",
+            "actions": [
+                { "JumpIf": { "condition": { "var": "good", "op": "Eq", "value": true }, "target_label": "good_end" } },
+                { "Dialogue": { "speaker_name": null, "text": "Fallback", "audio_path": null } },
+                { "Jump": { "target_label": "done" } },
+                { "Label": { "name": "good_end" } },
+                { "Dialogue": { "speaker_name": null, "text": "Gut!", "audio_path": null } },
+                { "Label": { "name": "done" } }
+            ]
+        }))
+        .is_error);
+
+        let res = tool_get_story_graph(&json!({ "path": ch_path }));
+        assert!(!res.is_error);
+        let val: Value = serde_json::from_str(&res.content[0].text).unwrap();
+        assert!(val["unreachable_action_indices"].as_array().unwrap().is_empty());
+        let jump_if_node = val["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["kind"] == "jump_if")
+            .expect("jump_if node expected");
+        assert_eq!(jump_if_node["outgoing_targets"].as_array().unwrap().len(), 2);
     }
 }

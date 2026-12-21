@@ -8,8 +8,8 @@ Zusätzlich verfügt VN Creator über einen integrierten **Model Context Protoco
 
 ## Features
 
-- **Editor:** Erstelle Kapitel, Dialoge, Charaktere (inkl. optionaler Rahmen-Bilder via `character_frame_image`) und Entscheidungen direkt in der App.
-- **Player:** Spiele deine erstellten Kapitel ab, inkl. Text-Animationen, Audio (Musik, Voice, SFX), Branching (Choices) sowie 16:9-Querformat und 9:16-Portrait/Hochformat.
+- **Editor:** Erstelle Kapitel, Dialoge, Charaktere (inkl. optionaler Rahmen-Bilder via `character_frame_image` & `expression`), Variablen/Bedingungen, Entscheidungen und Folgekapitel — inkl. **Undo/Redo**, **Duplizieren**, **Live-Validierung** und **„▶ Ab dieser Aktion testen“**.
+- **Player:** Spiele deine erstellten Kapitel ab, inkl. Text-Animationen, Audio (Musik, Voice, SFX), Variablen & bedingten Choices, **Klick-zum-Weiterlesen**, **Auto-Read**, **Skip-Modus** sowie 16:9-Querformat und 9:16-Portrait/Hochformat.
 - **Settings:** Anpassbare Tastenkürzel und globale Lautstärke.
 - **Hilfe:** Integriertes Hilfesystem.
 - **MCP Server (KI-Integration):** Standardisierter MCP-Server (JSON-RPC über stdio) zur vollständigen Steuerung des Studios durch KI-Agenten.
@@ -107,9 +107,10 @@ Oder direkt mit dem kompilierten Binary:
 | `launch_editor` | Startet den VN-Editor in einem neuen Fenster (optional mit Kapitel). | `path` *(optional)* |
 | `get_settings` | Liefert die aktuellen Einstellungen der App (Lautstärken, Shortcuts). | *(keine)* |
 
-### Projekt-Manifest (`project.json`), Charakter-Ausdrücke & `LoadChapter`
+### Projekt-Manifest (`project.json`), Charakter-Ausdrücke, Variablen & `LoadChapter`
 - Im optionalen `project.json` lassen sich `title`, `start_chapter`, `default_theme`, `chapters` und `characters` (mit `id`, `display_name`, `name_color`, `default_sprite`, `expressions`, `voice_profile`) zentral pflegen.
 - `ShowCharacter` unterstützt neben `image_path` das optionale Feld `expression`, das über `project.json` automatisch auf den passenden Sprite aufgelöst wird.
+- **Story-Variablen & Bedingungen:** `SetVar`, `AddVar`, `JumpIf` und optionale `condition`-Einträge an `ChoiceOption` ermöglichen echte verzweigte Geschichten (Flags, Punkte, Texte); Variablen werden in Savegames und über `LoadChapter` hinweg erhalten.
 - `LoadChapter { chapter_path }` ermöglicht mehrteilige Geschichten mit nahtlosem Kapitelwechsel (inkl. Schleifen-Schutz im Player).
 
 ### MCP Resources & Prompts

@@ -62,6 +62,7 @@ struct VisualNovelApp {
     state: AppState,
     settings: Settings,
     project: Option<ProjectManifest>,
+    return_to_editor: Option<Box<VnEditor>>,
     show_exit_warning: bool,
     skip_exit_warning: bool,
     error_message: Option<String>,
@@ -73,6 +74,7 @@ impl VisualNovelApp {
             state: initial_state,
             settings: Settings::load(),
             project: ProjectManifest::load_default(),
+            return_to_editor: None,
             show_exit_warning: false,
             skip_exit_warning: false,
             error_message: None,
@@ -87,6 +89,7 @@ impl eframe::App for VisualNovelApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
 
         let mut go_back = false;
+        let mut go_back_to_editor = false;
 
         // --- GLOBALE NAVIGATION ---
         // Ein "Zurück"-Knopf, der IMMER ganz oben angezeigt wird, außer wir sind im Hauptmenü
@@ -95,6 +98,12 @@ impl eframe::App for VisualNovelApp {
             // FIX 2: Panels verlangen jetzt .show_inside(ui, ...) statt .show(ctx, ...)
             egui::Panel::top("global_nav").show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if matches!(self.state, AppState::Playing(_)) && self.return_to_editor.is_some()
+                        && ui.button("⬅ Zurück zum Editor").clicked()
+                    {
+                        go_back_to_editor = true;
+                    }
+
                     if ui.button("⬅ Zurück zum Hauptmenü").clicked() {
 
                         // Wenn wir im Editor sind mit ungespeicherten Änderungen UND die Warnung nicht blockiert ist: Popup zeigen!
@@ -157,8 +166,13 @@ impl eframe::App for VisualNovelApp {
         }
 
         // --- DER ZUSTANDS-WECHSEL ---
-        if go_back {
+        if go_back_to_editor
+            && let Some(editor) = self.return_to_editor.take()
+        {
+            self.state = AppState::Editing(editor);
+        } else if go_back {
             self.state = AppState::MainMenu;
+            self.return_to_editor = None;
             self.show_exit_warning = false; // Zur Sicherheit das Popup schließen
         }
 
@@ -185,6 +199,7 @@ impl eframe::App for VisualNovelApp {
 
         // --- HAUPTBEREICH ANZEIGEN ---
         // FIX 3: Auch hier 'show_inside(ui, ...)'!
+        let mut play_from_editor_idx: Option<usize> = None;
         egui::CentralPanel::default().show_inside(ui, |ui| {
 
             match &mut self.state {
@@ -285,7 +300,8 @@ impl eframe::App for VisualNovelApp {
 
                 // 3. DER EDITOR (VnEditor)
                 AppState::Editing(editor) => {
-                    editor.ui(ui, &self.settings);
+                    editor.ui(ui, &self.settings, self.project.as_ref());
+                    play_from_editor_idx = editor.pending_play_from.take();
                 }
 
                 AppState::SettingsMenu => {
@@ -376,6 +392,19 @@ impl eframe::App for VisualNovelApp {
                 }
             }
         });
+
+        if let Some(start_idx) = play_from_editor_idx
+            && let AppState::Editing(editor) = std::mem::replace(&mut self.state, AppState::MainMenu)
+        {
+            let chapter = editor.chapter.clone();
+            self.return_to_editor = Some(editor);
+            self.state = AppState::Playing(Box::new(VnPlayer::new_at_index(
+                chapter,
+                start_idx,
+                &self.settings,
+                self.project.clone(),
+            )));
+        }
     }
 }
 

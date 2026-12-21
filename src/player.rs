@@ -1,8 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use eframe::egui;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
-use crate::models::{Chapter, Action, ActiveCharacter, ChoiceOption, ProjectManifest, SaveState, AspectRatio, Theme};
+use crate::models::{Chapter, Action, ActiveCharacter, ChoiceOption, ProjectManifest, SaveState, AspectRatio, Theme, VarValue};
 use crate::settings::Settings;
+
+struct TextboxActions {
+    skip_text: bool,
+    advance: bool,
+    toggle_auto: bool,
+    toggle_skip: bool,
+}
 
 pub struct VnPlayer {
     chapter: Chapter,
@@ -30,6 +37,7 @@ pub struct VnPlayer {
     show_history: bool,
     
     waiting_for_choice: Option<(String, Vec<ChoiceOption>)>,
+    variables: BTreeMap<String, VarValue>,
 
     _audio_stream: Option<MixerDeviceSink>,
     audio_player: Option<Player>,
@@ -44,6 +52,10 @@ pub struct VnPlayer {
     char_fade: f32,
     has_applied_initial_aspect: bool,
     layout_override: Option<AspectRatio>,
+    auto_mode: bool,
+    auto_timer: f32,
+    skip_mode: bool,
+    skip_timer: f32,
 }
 
 impl VnPlayer {
@@ -136,6 +148,7 @@ impl VnPlayer {
             history: Vec::new(),
             show_history: false,
             waiting_for_choice: None,
+            variables: BTreeMap::new(),
             _audio_stream: stream_handle,
             audio_player: voice_player,
             bgm_player,
@@ -147,6 +160,10 @@ impl VnPlayer {
             char_fade: 1.0,
             has_applied_initial_aspect: false,
             layout_override: None,
+            auto_mode: false,
+            auto_timer: 0.0,
+            skip_mode: false,
+            skip_timer: 0.0,
         };
 
         vn_player.apply_volumes(settings);
@@ -172,6 +189,95 @@ impl VnPlayer {
         vn_player
     }
 
+    pub fn new_at_index(
+        chapter: Chapter,
+        start_index: usize,
+        settings: &Settings,
+        project: Option<ProjectManifest>,
+    ) -> Self {
+        let mut player = Self::create_empty(chapter, settings, project);
+        let target = start_index.min(player.chapter.actions.len());
+
+        let mut bg: Option<String> = None;
+        let mut bg_aspect = 16.0_f32 / 9.0_f32;
+        let mut active_chars: Vec<ActiveCharacter> = Vec::new();
+        let mut vars: BTreeMap<String, VarValue> = BTreeMap::new();
+        let mut last_bgm: Option<String> = None;
+
+        for action in &player.chapter.actions[..target] {
+            match action {
+                Action::SetBackground { image_path } => {
+                    bg = Some(image_path.clone());
+                    bg_aspect = image::image_dimensions(image_path)
+                        .map(|d| d.0 as f32 / d.1 as f32)
+                        .unwrap_or(16.0 / 9.0);
+                }
+                Action::ShowCharacter { character_id, image_path, expression } => {
+                    let resolved = player
+                        .project
+                        .as_ref()
+                        .map(|p| p.resolve_character_sprite(character_id, image_path, expression.as_deref()))
+                        .unwrap_or_else(|| image_path.clone());
+                    active_chars.retain(|c| c.id != *character_id);
+                    active_chars.push(ActiveCharacter {
+                        id: character_id.clone(),
+                        image_path: resolved,
+                    });
+                }
+                Action::HideCharacter { character_id } => {
+                    active_chars.retain(|c| c.id != *character_id);
+                }
+                Action::SetVar { name, value } => {
+                    let key = name.trim();
+                    if !key.is_empty() {
+                        vars.insert(key.to_string(), value.clone());
+                    }
+                }
+                Action::AddVar { name, delta } => {
+                    Self::apply_add_var(&mut vars, name, *delta);
+                }
+                Action::PlayMusic { audio_path } => {
+                    last_bgm = if audio_path.trim().is_empty() {
+                        None
+                    } else {
+                        Some(audio_path.clone())
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        player.current_background = bg;
+        player.current_bg_aspect = bg_aspect;
+        player.active_characters = active_chars;
+        player.variables = vars;
+        player.current_bgm = last_bgm;
+
+        if let Some(bgm) = &player.current_bgm
+            && let Some(bgm_player) = &player.bgm_player
+            && let Ok(file) = std::fs::File::open(bgm)
+            && let Ok(source) = Decoder::try_from(file)
+        {
+            bgm_player.append(source.repeat_infinite());
+        }
+
+        player.current_index = target;
+        player.process_actions_until_dialogue(settings);
+        player
+    }
+
+    fn apply_add_var(vars: &mut BTreeMap<String, VarValue>, name: &str, delta: i64) {
+        let key = name.trim();
+        if key.is_empty() {
+            return;
+        }
+        let current = match vars.get(key) {
+            Some(VarValue::Int(n)) => *n,
+            _ => 0,
+        };
+        vars.insert(key.to_string(), VarValue::Int(current.saturating_add(delta)));
+    }
+
     pub fn from_save(save: SaveState, settings: &Settings) -> Self {
         let mut player = Self::create_empty(save.chapter, settings, ProjectManifest::load_default());
         player.current_index = save.current_index;
@@ -183,6 +289,7 @@ impl VnPlayer {
         player.history = save.history;
         player.current_bgm = save.current_bgm.clone();
         player.waiting_for_choice = save.waiting_for_choice;
+        player.variables = save.variables;
         
         if let Some(bgm) = &player.current_bgm
             && !bgm.trim().is_empty()
@@ -208,6 +315,7 @@ impl VnPlayer {
             history: self.history.clone(),
             current_bgm: self.current_bgm.clone(),
             waiting_for_choice: self.waiting_for_choice.clone(),
+            variables: self.variables.clone(),
         }
     }
 
@@ -261,10 +369,21 @@ impl VnPlayer {
     }
 
     fn process_actions_until_dialogue(&mut self, settings: &Settings) {
+        const MAX_NON_DIALOGUE_STEPS: usize = 5_000;
         let mut visited_jumps = HashSet::new();
         let mut chapter_hops = 0usize;
+        let mut non_dialogue_steps = 0usize;
 
         while self.current_index < self.chapter.actions.len() {
+            non_dialogue_steps += 1;
+            if non_dialogue_steps > MAX_NON_DIALOGUE_STEPS {
+                self.error_message = Some(format!(
+                    "Ausführungslimit ({}) erreicht bei Aktion #{} – mögliche Endlosschleife.",
+                    MAX_NON_DIALOGUE_STEPS, self.current_index
+                ));
+                self.is_finished = true;
+                break;
+            }
             let action = &self.chapter.actions[self.current_index];
 
             match action {
@@ -345,13 +464,50 @@ impl VnPlayer {
                     }
                 }
                 Action::Choice { question, options } => {
-                    self.waiting_for_choice = Some((question.clone(), options.clone()));
+                    let visible_options: Vec<ChoiceOption> = options
+                        .iter()
+                        .filter(|opt| {
+                            opt.condition
+                                .as_ref()
+                                .is_none_or(|c| c.evaluate(&self.variables))
+                        })
+                        .cloned()
+                        .collect();
+                    if visible_options.is_empty() {
+                        self.current_index += 1;
+                        continue;
+                    }
+                    self.auto_mode = false;
+                    self.skip_mode = false;
+                    self.auto_timer = 0.0;
+                    self.skip_timer = 0.0;
+                    self.waiting_for_choice = Some((question.clone(), visible_options));
                     self.current_speaker = None;
                     self.current_text = question.clone();
                     self.text_elapsed_time = 0.0;
                     self.text_target_duration = 0.0;
                     self.history.push((None, question.clone()));
                     break;
+                }
+                Action::SetVar { name, value } => {
+                    let key = name.trim();
+                    if !key.is_empty() {
+                        self.variables.insert(key.to_string(), value.clone());
+                    }
+                    self.current_index += 1;
+                }
+                Action::AddVar { name, delta } => {
+                    Self::apply_add_var(&mut self.variables, name, *delta);
+                    self.current_index += 1;
+                }
+                Action::JumpIf { condition, target_label } => {
+                    let cond_met = condition.evaluate(&self.variables);
+                    let target = target_label.clone();
+                    if cond_met && let Some(target_idx) = self.find_label_index(&target) {
+                        self.current_index = target_idx;
+                    } else {
+                        self.current_index += 1;
+                    }
                 }
                 Action::Dialogue { speaker_name, text, audio_path } => {
                     self.current_speaker = speaker_name.clone();
@@ -477,10 +633,18 @@ impl VnPlayer {
         }
     }
 
-    fn draw_textbox_body(&self, ui: &mut egui::Ui, settings: &Settings, is_vertical: bool) -> (bool, bool) {
-        let mut skip_text = false;
-        let mut advance_chapter = false;
+    fn draw_textbox_body(&self, ui: &mut egui::Ui, settings: &Settings, is_vertical: bool) -> TextboxActions {
+        let mut out = TextboxActions {
+            skip_text: false,
+            advance: false,
+            toggle_auto: false,
+            toggle_skip: false,
+        };
         let binds = &settings.keybindings;
+        let can_interact = !self.is_in_menu
+            && !self.show_history
+            && self.waiting_for_choice.is_none()
+            && self.error_message.is_none();
 
         ui.vertical(|ui| {
             if let Some(speaker) = &self.current_speaker {
@@ -508,13 +672,26 @@ impl VnPlayer {
             let text_max_h = (ui.available_height() - footer_h).max(40.0);
             let font_size = if is_vertical { 18.0 } else { 20.0 };
 
-            egui::ScrollArea::vertical()
+            let text_clicked = egui::ScrollArea::vertical()
                 .id_salt(if is_vertical { "dialogue_scroll_v" } else { "dialogue_scroll_h" })
                 .max_height(text_max_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(&visible_text).size(font_size));
-                });
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&visible_text).size(font_size))
+                            .sense(egui::Sense::click()),
+                    )
+                    .clicked()
+                })
+                .inner;
+
+            if text_clicked && can_interact {
+                if visible_chars < total_chars {
+                    out.skip_text = true;
+                } else {
+                    out.advance = true;
+                }
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
                 if self.waiting_for_choice.is_none() && !self.is_in_menu {
@@ -523,16 +700,23 @@ impl VnPlayer {
 
                     if visible_chars < total_chars {
                         if ui.button("⏭ Überspringen").clicked() || skip_pressed {
-                            skip_text = true;
+                            out.skip_text = true;
                         }
                     } else if ui.button("Weiter ➡").clicked() || advance_pressed {
-                        advance_chapter = true;
+                        out.advance = true;
+                    }
+
+                    if ui.selectable_label(self.skip_mode, "⏩ Skip").clicked() {
+                        out.toggle_skip = true;
+                    }
+                    if ui.selectable_label(self.auto_mode, "🔄 Auto").clicked() {
+                        out.toggle_auto = true;
                     }
                 }
             });
         });
 
-        (skip_text, advance_chapter)
+        out
     }
 
     fn draw_portrait_column(
@@ -894,8 +1078,12 @@ impl VnPlayer {
             egui::Frame::default()
         };
 
-        let mut skip_text = false;
-        let mut advance_chapter = false;
+        let mut tb_actions = TextboxActions {
+            skip_text: false,
+            advance: false,
+            toggle_auto: false,
+            toggle_skip: false,
+        };
 
         if is_vertical {
             // Mobiles Hochformat: Charaktere auf der Bühne oberhalb der Textbox
@@ -970,9 +1158,7 @@ impl VnPlayer {
                 .stroke(if show_text_frame { egui::Stroke::new(2.0, frame_color) } else { egui::Stroke::NONE })
                 .inner_margin(16.0)
                 .show(&mut text_ui, |ui| {
-                    let (skip, adv) = self.draw_textbox_body(ui, settings, true);
-                    skip_text = skip;
-                    advance_chapter = adv;
+                    tb_actions = self.draw_textbox_body(ui, settings, true);
                 });
         } else {
             // Querformat: Porträts in Spalten links und rechts der Textbox
@@ -1001,9 +1187,7 @@ impl VnPlayer {
                         let mut mid_ui = ui.new_child(egui::UiBuilder::new().max_rect(mid_rect));
 
                         egui::Frame::default().inner_margin(20.0).show(&mut mid_ui, |ui| {
-                            let (skip, adv) = self.draw_textbox_body(ui, settings, false);
-                            skip_text = skip;
-                            advance_chapter = adv;
+                            tb_actions = self.draw_textbox_body(ui, settings, false);
                         });
 
                         self.draw_portrait_column(
@@ -1018,8 +1202,62 @@ impl VnPlayer {
                 });
         }
 
+        if tb_actions.toggle_auto {
+            self.auto_mode = !self.auto_mode;
+            self.auto_timer = 0.0;
+            if self.auto_mode {
+                self.skip_mode = false;
+                self.skip_timer = 0.0;
+            }
+        }
+        if tb_actions.toggle_skip {
+            self.skip_mode = !self.skip_mode;
+            self.skip_timer = 0.0;
+            if self.skip_mode {
+                self.auto_mode = false;
+                self.auto_timer = 0.0;
+            }
+        }
+
+        let mut skip_text = tb_actions.skip_text;
+        let mut advance_chapter = tb_actions.advance;
+
+        if !self.is_in_menu
+            && !self.show_history
+            && self.waiting_for_choice.is_none()
+            && self.error_message.is_none()
+        {
+            let total_chars = self.current_text.chars().count();
+            let visible_chars = self.compute_visible_char_count();
+            if self.skip_mode {
+                self.skip_timer += dt;
+                ui.ctx().request_repaint();
+                if self.skip_timer >= 0.08 {
+                    self.skip_timer = 0.0;
+                    if visible_chars < total_chars {
+                        skip_text = true;
+                    } else {
+                        advance_chapter = true;
+                    }
+                }
+            } else if self.auto_mode {
+                let voice_done = self.audio_player.as_ref().is_none_or(|p| p.empty());
+                if visible_chars >= total_chars && voice_done {
+                    self.auto_timer += dt;
+                    ui.ctx().request_repaint();
+                    if self.auto_timer >= 1.0 {
+                        self.auto_timer = 0.0;
+                        advance_chapter = true;
+                    }
+                } else {
+                    self.auto_timer = 0.0;
+                }
+            }
+        }
+
         if skip_text {
             self.text_elapsed_time = self.text_target_duration;
+            self.auto_timer = 0.0;
         }
 
         if let Some((_, options)) = &self.waiting_for_choice {
@@ -1087,6 +1325,8 @@ impl VnPlayer {
         }
 
         if advance_chapter && !self.is_in_menu && self.waiting_for_choice.is_none() {
+            self.auto_timer = 0.0;
+            self.skip_timer = 0.0;
             self.next_action(settings);
         }
 
@@ -1172,7 +1412,7 @@ mod tests {
                 Action::Choice {
                     question: "Wohin?".to_string(),
                     options: vec![
-                        ChoiceOption { text: "Links".to_string(), target_label: "end".to_string() },
+                        ChoiceOption { text: "Links".to_string(), target_label: "end".to_string(), condition: None },
                     ],
                 },
                 Action::Label { name: "end".to_string() },
@@ -1346,8 +1586,8 @@ mod tests {
                 Action::Choice {
                     question: "Wohin?".to_string(),
                     options: vec![
-                        ChoiceOption { text: "A".to_string(), target_label: "lbl_a".to_string() },
-                        ChoiceOption { text: "Fehlend".to_string(), target_label: "missing".to_string() },
+                        ChoiceOption { text: "A".to_string(), target_label: "lbl_a".to_string(), condition: None },
+                        ChoiceOption { text: "Fehlend".to_string(), target_label: "missing".to_string(), condition: None },
                     ],
                 },
                 Action::Dialogue { speaker_name: None, text: "Fallback".to_string(), audio_path: None },
@@ -1551,5 +1791,152 @@ mod tests {
         assert!(looped.error_message.as_deref().is_some_and(|m| m.contains("Wechsellimit")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_variables_add_and_jump_if_loop_and_branching() {
+        use crate::models::{CompareOp, Condition};
+
+        let chapter = Chapter {
+            title: "Vars".to_string(),
+            theme: None,
+            actions: vec![
+                Action::SetVar { name: "count".to_string(), value: VarValue::Int(0) },
+                Action::Label { name: "inc".to_string() },
+                Action::AddVar { name: "count".to_string(), delta: 1 },
+                Action::JumpIf {
+                    condition: Condition {
+                        var: "count".to_string(),
+                        op: CompareOp::Lt,
+                        value: VarValue::Int(3),
+                    },
+                    target_label: "inc".to_string(),
+                },
+                Action::Dialogue { speaker_name: None, text: "Fertig".to_string(), audio_path: None },
+            ],
+        };
+        let player = VnPlayer::new_with_project(chapter, &Settings::default(), None);
+        assert_eq!(player.current_text, "Fertig");
+        assert_eq!(player.variables.get("count"), Some(&VarValue::Int(3)));
+        assert!(player.error_message.is_none());
+    }
+
+    #[test]
+    fn test_conditional_choice_filtering_and_empty_skip() {
+        use crate::models::{CompareOp, Condition};
+
+        let chapter = Chapter {
+            title: "CondChoice".to_string(),
+            theme: None,
+            actions: vec![
+                Action::SetVar { name: "has_key".to_string(), value: VarValue::Bool(false) },
+                Action::Choice {
+                    question: "Tür".to_string(),
+                    options: vec![
+                        ChoiceOption {
+                            text: "Mit Schlüssel öffnen".to_string(),
+                            target_label: "open".to_string(),
+                            condition: Some(Condition {
+                                var: "has_key".to_string(),
+                                op: CompareOp::Eq,
+                                value: VarValue::Bool(true),
+                            }),
+                        },
+                        ChoiceOption {
+                            text: "Zurück".to_string(),
+                            target_label: "back".to_string(),
+                            condition: None,
+                        },
+                    ],
+                },
+                Action::Label { name: "back".to_string() },
+                Action::Choice {
+                    question: "Unsichtbar".to_string(),
+                    options: vec![ChoiceOption {
+                        text: "Nur mit Flag".to_string(),
+                        target_label: "open".to_string(),
+                        condition: Some(Condition {
+                            var: "has_key".to_string(),
+                            op: CompareOp::Eq,
+                            value: VarValue::Bool(true),
+                        }),
+                    }],
+                },
+                Action::Dialogue { speaker_name: None, text: "Weiter nach Skip".to_string(), audio_path: None },
+                Action::Label { name: "open".to_string() },
+                Action::Dialogue { speaker_name: None, text: "Offen".to_string(), audio_path: None },
+            ],
+        };
+        let settings = Settings::default();
+        let mut player = VnPlayer::new_with_project(chapter, &settings, None);
+        let opts = &player.waiting_for_choice.as_ref().unwrap().1;
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].text, "Zurück");
+
+        player.choose_option("back", &settings);
+        assert!(player.waiting_for_choice.is_none());
+        assert_eq!(player.current_text, "Weiter nach Skip");
+    }
+
+    #[test]
+    fn test_variables_persist_across_save_and_load_chapter() {
+        let unique = format!(
+            "vn_creator_var_ch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ch2_path = dir.join("ch2.json");
+        let ch2 = Chapter {
+            title: "Ch2".to_string(),
+            theme: None,
+            actions: vec![
+                Action::AddVar { name: "points".to_string(), delta: 5 },
+                Action::Dialogue { speaker_name: None, text: "Ch2".to_string(), audio_path: None },
+            ],
+        };
+        std::fs::write(&ch2_path, serde_json::to_string(&ch2).unwrap()).unwrap();
+
+        let ch1 = Chapter {
+            title: "Ch1".to_string(),
+            theme: None,
+            actions: vec![
+                Action::SetVar { name: "points".to_string(), value: VarValue::Int(2) },
+                Action::LoadChapter { chapter_path: ch2_path.to_string_lossy().to_string() },
+            ],
+        };
+        let settings = Settings::default();
+        let player = VnPlayer::new_with_project(ch1, &settings, None);
+        assert_eq!(player.variables.get("points"), Some(&VarValue::Int(7)));
+
+        let save_json = serde_json::to_string(&player.export_save()).unwrap();
+        let restored = VnPlayer::from_save(serde_json::from_str(&save_json).unwrap(), &settings);
+        assert_eq!(restored.variables.get("points"), Some(&VarValue::Int(7)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_new_at_index_reconstructs_stage_and_variables() {
+        let chapter = Chapter {
+            title: "PlayFrom".to_string(),
+            theme: None,
+            actions: vec![
+                Action::SetBackground { image_path: "bg.png".to_string() },
+                Action::ShowCharacter { character_id: "alice".to_string(), image_path: "a.png".to_string(), expression: None },
+                Action::SetVar { name: "trust".to_string(), value: VarValue::Int(4) },
+                Action::Dialogue { speaker_name: None, text: "Übersprungen".to_string(), audio_path: None },
+                Action::Dialogue { speaker_name: Some("Alice".to_string()), text: "Ab hier".to_string(), audio_path: None },
+            ],
+        };
+        let player = VnPlayer::new_at_index(chapter, 4, &Settings::default(), None);
+        assert_eq!(player.current_background.as_deref(), Some("bg.png"));
+        assert_eq!(player.active_characters.len(), 1);
+        assert_eq!(player.variables.get("trust"), Some(&VarValue::Int(4)));
+        assert_eq!(player.current_text, "Ab hier");
     }
 }
