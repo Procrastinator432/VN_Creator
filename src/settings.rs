@@ -495,4 +495,37 @@ mod tests {
             "Strg + Shift + Alt + A"
         );
     }
+
+    #[test]
+    fn test_ui_settings_tabs_and_escape_cancels_key_capture() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(700.0, 600.0))
+            .build_ui_state(
+                |ui, s: &mut Settings| {
+                    let changed = s.ui(ui);
+                    assert!(!changed);
+                },
+                Settings::default(),
+            );
+        harness.step();
+
+        harness.get_by_label("Tastenbelegung").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().active_tab, 1);
+
+        harness
+            .get_all_by_label("Leertaste")
+            .next()
+            .expect("Space shortcut button")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().waiting_for_key.is_some());
+        assert!(harness.query_by_label("(ESC zum Abbrechen)").is_some());
+
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(harness.state().waiting_for_key.is_none());
+    }
 }

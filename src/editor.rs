@@ -1247,4 +1247,108 @@ mod tests {
         assert!(!res.valid);
         assert_eq!(res.errors_count, 1);
     }
+
+    fn make_editor_harness(editor: VnEditor) -> egui_kittest::Harness<'static, VnEditor> {
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_ui_state(
+                |ui, ed: &mut VnEditor| {
+                    let settings = Settings::default();
+                    ed.ui(ui, &settings, None);
+                },
+                editor,
+            )
+    }
+
+    #[test]
+    fn test_ui_editor_add_collapse_and_undo_redo() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = make_editor_harness(VnEditor::new());
+        harness.step();
+        assert!(!harness.state().is_dirty());
+
+        harness.get_by_label("➕ Dialog").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().chapter.actions.len(), 1);
+        assert!(harness.state().is_dirty());
+
+        harness.get_by_label("➕ BG").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().chapter.actions.len(), 2);
+
+        harness.get_by_label("↩ Undo").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().chapter.actions.len(), 1);
+
+        harness.get_by_label("↪ Redo").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().chapter.actions.len(), 2);
+
+        harness.get_by_label("🔼 Alle zu").click();
+        harness.run_steps(2);
+        assert!(harness.state().collapsed_states.iter().all(|&c| c));
+
+        harness.get_by_label("🔽 Alle auf").click();
+        harness.run_steps(2);
+        assert!(harness.state().collapsed_states.iter().all(|&c| !c));
+    }
+
+    #[test]
+    fn test_ui_editor_live_validation_panel_and_play_from_here() {
+        use egui_kittest::kittest::Queryable;
+
+        let chapter = Chapter {
+            title: "ValUI".to_string(),
+            theme: None,
+            actions: vec![Action::Jump {
+                target_label: "missing_lbl".to_string(),
+            }],
+        };
+        let mut harness = make_editor_harness(VnEditor::with_chapter(chapter));
+        harness.run_steps(2);
+
+        harness.get_by_label("❌ 1 · ⚠ 0").click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label_contains("missing_lbl").is_some());
+
+        harness.get_by_label("▶ Kapitel testen").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().pending_play_from, Some(0));
+    }
+
+    #[test]
+    fn test_ui_editor_typing_s_and_delete_does_not_fire_shortcuts() {
+        use egui_kittest::kittest::Queryable;
+
+        let chapter = Chapter {
+            title: "SafeTyping".to_string(),
+            theme: None,
+            actions: vec![Action::Dialogue {
+                speaker_name: None,
+                text: "Hallo".to_string(),
+                audio_path: None,
+            }],
+        };
+        let mut editor = VnEditor::with_chapter(chapter);
+        editor.selected_action = Some(0);
+        let mut harness = make_editor_harness(editor);
+        harness.run_steps(2);
+
+        // First TextInput in editor is the chapter title field
+        harness
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .next()
+            .expect("title text input exists")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.ctx.egui_wants_keyboard_input());
+
+        harness.key_press(egui::Key::S);
+        harness.step();
+        harness.key_press(egui::Key::Delete);
+        harness.step();
+
+        assert_eq!(harness.state().chapter.actions.len(), 1);
+    }
 }

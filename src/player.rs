@@ -1510,7 +1510,11 @@ impl VnPlayer {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height((log_h - 90.0).max(120.0))
+                        .auto_shrink([false, true])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
                         for (speaker, text) in &self.history {
                             if let Some(s) = speaker {
                                 ui.label(egui::RichText::new(s).color(egui::Color32::from_rgb(100, 200, 255)).strong().size(18.0));
@@ -2244,5 +2248,286 @@ mod tests {
         assert_eq!(loaded.variables.get("ok"), Some(&VarValue::Bool(true)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_harness(
+        size: egui::Vec2,
+        player: VnPlayer,
+        settings: Settings,
+    ) -> egui_kittest::Harness<'static, (VnPlayer, Settings)> {
+        egui_kittest::Harness::builder()
+            .with_size(size)
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(
+                |ui, (p, s): &mut (VnPlayer, Settings)| {
+                    p.ui(ui, s);
+                },
+                (player, settings),
+            )
+    }
+
+    #[test]
+    fn test_ui_player_dialogue_skip_and_advance_by_button_and_click() {
+        use egui_kittest::kittest::Queryable;
+
+        let chapter = Chapter {
+            title: "UI Flow".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Dialogue {
+                    speaker_name: Some("Alice".to_string()),
+                    text: "Erster Dialogsatz".to_string(),
+                    audio_path: None,
+                },
+                Action::Dialogue {
+                    speaker_name: Some("Bob".to_string()),
+                    text: "Zweiter Dialogsatz".to_string(),
+                    audio_path: None,
+                },
+            ],
+        };
+        let settings = Settings::default();
+        let player = VnPlayer::new_with_project(chapter, &settings, None);
+        let mut harness = make_harness(egui::vec2(1200.0, 800.0), player, settings);
+        harness.step();
+
+        assert!(harness.query_by_label("⏭ Überspringen").is_some());
+        harness.get_by_label("⏭ Überspringen").click();
+        harness.run_steps(2);
+
+        assert!(harness.query_by_label("Weiter ➡").is_some());
+        harness.get_by_label("Weiter ➡").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().0.current_text, "Zweiter Dialogsatz");
+
+        harness.get_by_label("⏭ Überspringen").click();
+        harness.run_steps(2);
+        harness.get_by_label("Zweiter Dialogsatz").click();
+        harness.run_steps(2);
+
+        assert!(harness.state().0.is_finished);
+        assert!(harness.query_by_label("Kapitel beendet.").is_some());
+    }
+
+    #[test]
+    fn test_ui_player_portrait_9_16_layout_and_multi_character() {
+        use egui_kittest::kittest::Queryable;
+
+        let chapter = Chapter {
+            title: "Portrait".to_string(),
+            theme: Some(Theme {
+                aspect_ratio: Some(AspectRatio::Portrait),
+                ..Theme::default()
+            }),
+            actions: vec![
+                Action::ShowCharacter {
+                    character_id: "a".to_string(),
+                    image_path: "".to_string(),
+                    expression: None,
+                    position: Some(CharacterPosition::Left),
+                },
+                Action::ShowCharacter {
+                    character_id: "b".to_string(),
+                    image_path: "".to_string(),
+                    expression: None,
+                    position: Some(CharacterPosition::Center),
+                },
+                Action::ShowCharacter {
+                    character_id: "c".to_string(),
+                    image_path: "".to_string(),
+                    expression: None,
+                    position: Some(CharacterPosition::Right),
+                },
+                Action::ScreenEffect {
+                    effect: ScreenEffectKind::FlashWhite,
+                    duration_secs: 0.2,
+                },
+                Action::Dialogue {
+                    speaker_name: Some("b".to_string()),
+                    text: "Drei Charaktere".to_string(),
+                    audio_path: None,
+                },
+                Action::Dialogue {
+                    speaker_name: None,
+                    text: "Zweite Szene".to_string(),
+                    audio_path: None,
+                },
+            ],
+        };
+        let settings = Settings::default();
+        let player = VnPlayer::new_with_project(chapter, &settings, None);
+        let mut harness = make_harness(egui::vec2(450.0, 800.0), player, settings);
+        harness.run_steps(3);
+
+        // First Space skips typewriter, second Space advances
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Drei Charaktere").is_some());
+
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(2);
+        assert_eq!(harness.state().0.current_text, "Zweite Szene");
+    }
+
+    #[test]
+    fn test_ui_player_escape_opens_and_closes_pause_menu() {
+        use egui_kittest::kittest::Queryable;
+
+        let chapter = Chapter {
+            title: "PauseTest".to_string(),
+            theme: None,
+            actions: vec![Action::Dialogue {
+                speaker_name: None,
+                text: "Laufendes Spiel".to_string(),
+                audio_path: None,
+            }],
+        };
+        let settings = Settings::default();
+        let player = VnPlayer::new_with_project(chapter, &settings, None);
+        let mut harness = make_harness(egui::vec2(1200.0, 800.0), player, settings);
+        harness.step();
+        assert!(!harness.state().0.is_in_menu);
+
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(harness.state().0.is_in_menu);
+        assert!(harness.query_by_label("▶ Weiterlesen").is_some());
+
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(!harness.state().0.is_in_menu);
+    }
+
+    #[test]
+    fn test_ui_player_choice_filtering_and_button_click() {
+        use crate::models::{CompareOp, Condition};
+        use egui_kittest::kittest::Queryable;
+
+        let chapter = Chapter {
+            title: "ChoiceUI".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Choice {
+                    question: "Entscheide dich!".to_string(),
+                    options: vec![
+                        ChoiceOption {
+                            text: "Option A".to_string(),
+                            target_label: "a".to_string(),
+                            condition: None,
+                        },
+                        ChoiceOption {
+                            text: "Option B".to_string(),
+                            target_label: "b".to_string(),
+                            condition: None,
+                        },
+                        ChoiceOption {
+                            text: "Versteckt".to_string(),
+                            target_label: "a".to_string(),
+                            condition: Some(Condition {
+                                var: "secret".to_string(),
+                                op: CompareOp::Eq,
+                                value: VarValue::Bool(true),
+                            }),
+                        },
+                    ],
+                },
+                Action::Label { name: "a".to_string() },
+                Action::Dialogue { speaker_name: None, text: "Ziel A".to_string(), audio_path: None },
+                Action::Label { name: "b".to_string() },
+                Action::Dialogue { speaker_name: None, text: "Ziel B".to_string(), audio_path: None },
+            ],
+        };
+        let settings = Settings::default();
+        let player = VnPlayer::new_with_project(chapter, &settings, None);
+        let mut harness = make_harness(egui::vec2(1200.0, 800.0), player, settings);
+        harness.run_steps(2);
+
+        assert!(harness.query_by_label("Versteckt").is_none());
+        assert!(harness.query_by_label("Option A").is_some());
+        assert!(harness.query_by_label("Option B").is_some());
+
+        harness.get_by_label("Option A").click();
+        harness.run_steps(2);
+        assert!(harness.state().0.waiting_for_choice.is_none());
+        assert_eq!(harness.state().0.current_text, "Ziel A");
+    }
+
+    #[test]
+    fn test_ui_player_logbook_and_auto_skip_toggles() {
+        use egui_kittest::kittest::Queryable;
+
+        let chapter = Chapter {
+            title: "LogAndModes".to_string(),
+            theme: None,
+            actions: vec![Action::Dialogue {
+                speaker_name: Some("Alice".to_string()),
+                text: "Text im Log".to_string(),
+                audio_path: None,
+            }],
+        };
+        let settings = Settings::default();
+        let player = VnPlayer::new_with_project(chapter, &settings, None);
+        let mut harness = make_harness(egui::vec2(1200.0, 800.0), player, settings);
+        harness.run_steps(2);
+
+        harness.get_by_label("📜 Log").click();
+        harness.run_steps(4);
+        assert!(harness.state().0.show_history);
+        assert!(harness.query_by_label("Logbuch").is_some());
+
+        harness.get_by_label("❌ Schließen").click();
+        harness.run_steps(2);
+        assert!(!harness.state().0.show_history);
+
+        harness.get_by_label("🔄 Auto").click();
+        harness.run_steps(2);
+        assert!(harness.state().0.auto_mode);
+        assert!(!harness.state().0.skip_mode);
+
+        harness.get_by_label("⏩ Skip").click();
+        harness.run_steps(2);
+        assert!(harness.state().0.skip_mode);
+        assert!(!harness.state().0.auto_mode);
+    }
+
+    #[test]
+    fn test_ui_player_preloader_missing_asset_does_not_softlock() {
+        use egui_kittest::kittest::Queryable;
+
+        let chapter = Chapter {
+            title: "MissingAsset".to_string(),
+            theme: None,
+            actions: vec![
+                Action::SetBackground {
+                    image_path: "assets/definitely_missing_test_bg.png".to_string(),
+                    transition: None,
+                },
+                Action::Dialogue {
+                    speaker_name: None,
+                    text: "Weiter trotz fehlendem Bild".to_string(),
+                    audio_path: None,
+                },
+            ],
+        };
+        let settings = Settings::default();
+        let player = VnPlayer::new_with_project(chapter, &settings, None);
+        let mut harness = make_harness(egui::vec2(1200.0, 800.0), player, settings);
+        egui_extras::install_image_loaders(&harness.ctx);
+
+        for _ in 0..30 {
+            harness.step();
+            if !harness.state().0.is_loading {
+                break;
+            }
+        }
+        harness.run_steps(2);
+
+        assert!(!harness.state().0.is_loading);
+        assert!(harness.state().0.error_message.is_some());
+        assert!(harness.query_by_label("OK").is_some());
+
+        harness.get_by_label("OK").click();
+        harness.run_steps(2);
+        assert!(harness.state().0.error_message.is_none());
     }
 }

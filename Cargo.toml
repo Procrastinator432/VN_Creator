@@ -24,3 +24,6 @@ egui_extras = { version = "0.34.2", features = ["all_loaders"] }
 rodio = "0.22.2"
 image = "0.25.10"
 rfd = "0.17.2"
+
+[dev-dependencies]
+egui_kittest = "0.34.2"

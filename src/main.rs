@@ -83,10 +83,8 @@ impl VisualNovelApp {
 }
 
 // HIER ist unsere echte Haupt-App!
-impl eframe::App for VisualNovelApp {
-
-    // FIX 1: eframe 0.34 verlangt 'fn ui' anstelle von 'fn update'
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl VisualNovelApp {
+    fn render_ui(&mut self, ui: &mut egui::Ui) {
 
         let mut go_back = false;
         let mut go_back_to_editor = false;
@@ -408,6 +406,13 @@ impl eframe::App for VisualNovelApp {
     }
 }
 
+impl eframe::App for VisualNovelApp {
+    // FIX 1: eframe 0.34 verlangt 'fn ui' anstelle von 'fn update'
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui(ui);
+    }
+}
+
 fn setup_custom_theme(ctx: &egui::Context) {
     let mut style = (*ctx.global_style()).clone();
     
@@ -629,6 +634,86 @@ mod tests {
         for ch in &help.chapters {
             assert!(!ch.title.is_empty());
             assert!(!ch.content.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_ui_main_app_full_navigation_dirty_warning_and_editor_play_roundtrip() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = VisualNovelApp::new(AppState::MainMenu);
+        app.project = None;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_ui_state(
+                |ui, a: &mut VisualNovelApp| {
+                    a.render_ui(ui);
+                },
+                app,
+            );
+        harness.step();
+
+        // MainMenu -> Help -> MainMenu
+        harness.get_by_label("❓ Hilfe & Anleitung").click();
+        harness.run_steps(2);
+        assert!(matches!(harness.state().state, AppState::HelpMenu(_)));
+        assert!(harness.query_all_by_label_contains("Grundlagen").next().is_some());
+        harness.get_by_label("🔙 Zurück zum Hauptmenü").click();
+        harness.run_steps(2);
+        assert!(matches!(harness.state().state, AppState::MainMenu));
+
+        // MainMenu -> Settings -> key capture cancel with Esc stays in Settings -> Esc returns
+        harness.get_by_label("⚙ Einstellungen").click();
+        harness.run_steps(4);
+        assert!(matches!(harness.state().state, AppState::SettingsMenu));
+        harness.get_by_label("Tastenbelegung").click();
+        harness.run_steps(2);
+        harness.get_all_by_label("Leertaste").next().unwrap().click();
+        harness.run_steps(2);
+        assert!(harness.state().settings.waiting_for_key.is_some());
+
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(harness.state().settings.waiting_for_key.is_none());
+        assert!(matches!(harness.state().state, AppState::SettingsMenu));
+
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(matches!(harness.state().state, AppState::MainMenu));
+
+        // MainMenu -> clean Editor -> immediate return without warning
+        harness.get_by_label("✏ Neuen Editor öffnen").click();
+        harness.run_steps(2);
+        assert!(matches!(harness.state().state, AppState::Editing(_)));
+        harness.get_by_label("⬅ Zurück zum Hauptmenü").click();
+        harness.run_steps(2);
+        assert!(matches!(harness.state().state, AppState::MainMenu));
+        assert!(!harness.state().show_exit_warning);
+
+        // Re-enter Editor -> dirty -> warning popup -> cancel -> play from editor -> return to editor
+        harness.get_by_label("✏ Neuen Editor öffnen").click();
+        harness.run_steps(2);
+        harness.get_by_label("➕ Dialog").click();
+        harness.run_steps(2);
+
+        harness.get_by_label("⬅ Zurück zum Hauptmenü").click();
+        harness.run_steps(4);
+        assert!(harness.state().show_exit_warning);
+        assert!(harness.query_by_label("⚠ Ungespeicherte Änderungen").is_some());
+        harness.get_by_label("❌ Abbrechen").click();
+        harness.run_steps(2);
+        assert!(matches!(harness.state().state, AppState::Editing(_)));
+
+        harness.get_by_label("▶ Kapitel testen").click();
+        harness.run_steps(2);
+        assert!(matches!(harness.state().state, AppState::Playing(_)));
+        assert!(harness.query_by_label("⬅ Zurück zum Editor").is_some());
+
+        harness.get_by_label("⬅ Zurück zum Editor").click();
+        harness.run_steps(2);
+        match &harness.state().state {
+            AppState::Editing(ed) => assert_eq!(ed.chapter.actions.len(), 1),
+            _ => panic!("Expected return to AppState::Editing with unsaved dialog preserved"),
         }
     }
 }
