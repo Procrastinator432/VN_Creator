@@ -128,7 +128,12 @@ fn action_json_schema() -> Value {
                         "type": "object",
                         "required": ["image_path"],
                         "properties": {
-                            "image_path": { "type": "string" }
+                            "image_path": { "type": "string" },
+                            "transition": {
+                                "type": ["string", "null"],
+                                "enum": ["Fade", "Instant", "FadeToBlack", null],
+                                "description": "Optionaler Szenenübergang."
+                            }
                         }
                     }
                 }
@@ -144,7 +149,12 @@ fn action_json_schema() -> Value {
                         "properties": {
                             "character_id": { "type": "string" },
                             "image_path": { "type": "string", "description": "Optional, wenn 'expression' oder 'default_sprite' im Projekt-Manifest definiert ist." },
-                            "expression": { "type": ["string", "null"], "description": "Ausdrucks-Key aus project.json (z.B. 'happy', 'angry')." }
+                            "expression": { "type": ["string", "null"], "description": "Ausdrucks-Key aus project.json (z.B. 'happy', 'angry')." },
+                            "position": {
+                                "type": ["string", "null"],
+                                "enum": ["Left", "Center", "Right", null],
+                                "description": "Optionale Bühnenposition."
+                            }
                         }
                     }
                 }
@@ -321,6 +331,21 @@ fn action_json_schema() -> Value {
                         "properties": {
                             "condition": condition_json_schema(),
                             "target_label": { "type": "string" }
+                        }
+                    }
+                }
+            },
+            {
+                "type": "object",
+                "required": ["ScreenEffect"],
+                "additionalProperties": false,
+                "properties": {
+                    "ScreenEffect": {
+                        "type": "object",
+                        "required": ["effect"],
+                        "properties": {
+                            "effect": { "type": "string", "enum": ["Shake", "FlashWhite", "FlashRed"] },
+                            "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 10.0 }
                         }
                     }
                 }
@@ -638,6 +663,21 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "export_bundle".to_string(),
+            description: "Exportiert ein spielbares Standalone-Bundle (Startkapitel + erreichbare Folgekapitel, optional project.json, alle referenzierten Assets und optional VN_Creator.exe) in einen Zielordner im Workspace.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["output_dir"],
+                "properties": {
+                    "output_dir": { "type": "string", "description": "Zielordner innerhalb des Workspaces (z.B. 'exports/demo')." },
+                    "entry_chapter": { "type": "string", "description": "Optionales Startkapitel (Fallback: start_chapter aus project.json)." },
+                    "project_path": { "type": "string", "description": "Optionaler Pfad zum Projekt-Manifest (Standard: 'project.json')." },
+                    "include_project": { "type": "boolean", "description": "Kopiert project.json mit (Standard: true)." },
+                    "include_executable": { "type": "boolean", "description": "Kopiert die aktuelle VN_Creator-Executable mit (Standard: false)." }
+                }
+            }),
+        },
     ]
 }
 
@@ -673,6 +713,7 @@ pub fn handle_tool_call(name: &str, arguments: &Value) -> CallToolResult {
         "upsert_character" => tool_upsert_character(arguments),
         "import_asset" => tool_import_asset(arguments),
         "bind_voice_lines" => tool_bind_voice_lines(arguments),
+        "export_bundle" => tool_export_bundle(arguments),
         unknown => CallToolResult::error(format!("Unbekanntes Tool: '{}'", unknown)),
     }
 }
@@ -828,16 +869,20 @@ fn tool_read_chapter(args: &Value) -> CallToolResult {
     let mut outline = Vec::new();
     for (idx, action) in chapter.actions.iter().enumerate() {
         let desc = match action {
-            Action::SetBackground { image_path } => format!("[#{}] Hintergrund setzen: {}", idx, image_path),
-            Action::ShowCharacter { character_id, image_path, expression } => {
+            Action::SetBackground { image_path, transition } => match transition {
+                Some(t) => format!("[#{}] Hintergrund setzen: {} [{}]", idx, image_path, t.as_str()),
+                None => format!("[#{}] Hintergrund setzen: {}", idx, image_path),
+            },
+            Action::ShowCharacter { character_id, image_path, expression, position } => {
+                let pos_tag = position.map(|p| format!(" @{}", p.as_str())).unwrap_or_default();
                 match expression.as_deref().filter(|e| !e.trim().is_empty()) {
                     Some(expr) if image_path.trim().is_empty() => {
-                        format!("[#{}] Charakter anzeigen: {} [expression: {}]", idx, character_id, expr)
+                        format!("[#{}] Charakter anzeigen: {} [expression: {}]{}", idx, character_id, expr, pos_tag)
                     }
                     Some(expr) => {
-                        format!("[#{}] Charakter anzeigen: {} [expression: {}] ({})", idx, character_id, expr, image_path)
+                        format!("[#{}] Charakter anzeigen: {} [expression: {}]{} ({})", idx, character_id, expr, pos_tag, image_path)
                     }
-                    None => format!("[#{}] Charakter anzeigen: {} ({})", idx, character_id, image_path),
+                    None => format!("[#{}] Charakter anzeigen: {}{} ({})", idx, character_id, pos_tag, image_path),
                 }
             }
             Action::HideCharacter { character_id } => format!("[#{}] Charakter verbergen: {}", idx, character_id),
@@ -866,6 +911,9 @@ fn tool_read_chapter(args: &Value) -> CallToolResult {
                     condition.value,
                     target_label
                 )
+            }
+            Action::ScreenEffect { effect, duration_secs } => {
+                format!("[#{}] Bildschirm-Effekt: {} ({:.2}s)", idx, effect.as_str(), duration_secs)
             }
         };
         outline.push(desc);
@@ -1984,6 +2032,217 @@ fn tool_bind_voice_lines(args: &Value) -> CallToolResult {
     }))
 }
 
+fn copy_rel_file(src: &Path, root: &Path, output_dir: &Path) -> Result<(String, u64), String> {
+    let rel = src
+        .strip_prefix(root)
+        .map_err(|_| format!("Pfad '{}' liegt außerhalb des Projekt-Roots.", src.display()))?;
+    let dst = output_dir.join(rel);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Konnte Zielordner '{}' nicht erstellen: {}", parent.display(), e))?;
+    }
+    let bytes = fs::copy(src, &dst)
+        .map_err(|e| format!("Konnte '{}' nicht nach '{}' kopieren: {}", src.display(), dst.display(), e))?;
+    Ok((rel.to_string_lossy().replace('\\', "/"), bytes))
+}
+
+fn tool_export_bundle(args: &Value) -> CallToolResult {
+    let output_dir_str = match args.get("output_dir").and_then(|v| v.as_str()) {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => return CallToolResult::error("Fehlender Parameter: 'output_dir'"),
+    };
+    let project_path_str = args
+        .get("project_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("project.json");
+    let include_project = args.get("include_project").and_then(|v| v.as_bool()).unwrap_or(true);
+    let include_executable = args.get("include_executable").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let root_clean = match resolve_workspace_path(".") {
+        Ok(p) => p,
+        Err(e) => return CallToolResult::error(e),
+    };
+    let output_dir = match resolve_workspace_path(output_dir_str) {
+        Ok(p) => p,
+        Err(e) => return CallToolResult::error(e),
+    };
+    if output_dir == root_clean {
+        return CallToolResult::error("Export direkt in das Projekt-Root-Verzeichnis ist nicht erlaubt.");
+    }
+
+    let project_abs = match resolve_workspace_path(project_path_str) {
+        Ok(p) => p,
+        Err(e) => return CallToolResult::error(e),
+    };
+    let project = if project_abs.exists() {
+        ProjectManifest::load_from(&project_abs)
+    } else {
+        None
+    };
+
+    let entry_str = match args
+        .get("entry_chapter")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| project.as_ref().and_then(|p| p.start_chapter.clone()))
+    {
+        Some(e) => e,
+        None => {
+            return CallToolResult::error(
+                "Kein 'entry_chapter' angegeben und kein 'start_chapter' in project.json gefunden.",
+            );
+        }
+    };
+
+    let entry_abs = match resolve_workspace_path(&entry_str) {
+        Ok(p) => p,
+        Err(e) => return CallToolResult::error(e),
+    };
+    if !entry_abs.exists() {
+        return CallToolResult::error(format!("Startkapitel '{}' nicht gefunden.", entry_str));
+    }
+
+    if let Err(e) = fs::create_dir_all(&output_dir) {
+        return CallToolResult::error(format!("Konnte Export-Ordner '{}' nicht anlegen: {}", output_dir_str, e));
+    }
+
+    let mut total_bytes: u64 = 0;
+    let mut chapters_copied: Vec<String> = Vec::new();
+    let mut referenced_assets: HashSet<String> = HashSet::new();
+    let mut visited_chapters: HashSet<PathBuf> = HashSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    queue.push_back(entry_abs.clone());
+
+    if let Some(proj) = &project {
+        if let Some(theme) = &proj.default_theme
+            && let Some(frame) = theme.character_frame_image.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            referenced_assets.insert(frame.to_string());
+        }
+        for ch in &proj.characters {
+            if let Some(ds) = ch.default_sprite.as_deref().filter(|s| !s.trim().is_empty()) {
+                referenced_assets.insert(ds.to_string());
+            }
+            for sprite in ch.expressions.values() {
+                if !sprite.trim().is_empty() {
+                    referenced_assets.insert(sprite.clone());
+                }
+            }
+        }
+    }
+
+    while let Some(ch_abs) = queue.pop_front() {
+        if !visited_chapters.insert(ch_abs.clone()) {
+            continue;
+        }
+        let content = match fs::read_to_string(&ch_abs) {
+            Ok(c) => c,
+            Err(e) => return CallToolResult::error(format!("Konnte Kapitel '{}' nicht lesen: {}", ch_abs.display(), e)),
+        };
+        let chapter: Chapter = match serde_json::from_str(&content) {
+            Ok(c) => c,
+            Err(e) => return CallToolResult::error(format!("Fehler beim Parsen von '{}': {}", ch_abs.display(), e)),
+        };
+
+        if let Some(theme) = &chapter.theme
+            && let Some(frame) = theme.character_frame_image.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            referenced_assets.insert(frame.to_string());
+        }
+
+        for act in &chapter.actions {
+            match act {
+                Action::SetBackground { image_path, .. } if !image_path.trim().is_empty() => {
+                    referenced_assets.insert(image_path.clone());
+                }
+                Action::ShowCharacter { character_id, image_path, expression, .. } => {
+                    let resolved = project
+                        .as_ref()
+                        .map(|p| p.resolve_character_sprite(character_id, image_path, expression.as_deref()))
+                        .unwrap_or_else(|| image_path.clone());
+                    if !resolved.trim().is_empty() {
+                        referenced_assets.insert(resolved);
+                    }
+                }
+                Action::Dialogue { audio_path: Some(audio), .. } if !audio.trim().is_empty() => {
+                    referenced_assets.insert(audio.clone());
+                }
+                Action::PlayMusic { audio_path } | Action::PlaySound { audio_path }
+                    if !audio_path.trim().is_empty() =>
+                {
+                    referenced_assets.insert(audio_path.clone());
+                }
+                Action::LoadChapter { chapter_path } if !chapter_path.trim().is_empty() => {
+                    match resolve_workspace_path(chapter_path) {
+                        Ok(next_abs) if next_abs.exists() => queue.push_back(next_abs),
+                        Ok(_) => {}
+                        Err(e) => return CallToolResult::error(e),
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match copy_rel_file(&ch_abs, &root_clean, &output_dir) {
+            Ok((rel, bytes)) => {
+                chapters_copied.push(rel);
+                total_bytes += bytes;
+            }
+            Err(e) => return CallToolResult::error(e),
+        }
+    }
+
+    if include_project && project_abs.exists() {
+        match copy_rel_file(&project_abs, &root_clean, &output_dir) {
+            Ok((_, bytes)) => total_bytes += bytes,
+            Err(e) => return CallToolResult::error(e),
+        }
+    }
+
+    let mut sorted_assets: Vec<String> = referenced_assets.into_iter().collect();
+    sorted_assets.sort();
+    let mut assets_copied = Vec::new();
+    let mut missing_assets = Vec::new();
+    for asset in sorted_assets {
+        match resolve_workspace_path(&asset) {
+            Ok(asset_abs) if asset_abs.exists() && asset_abs.is_file() => {
+                match copy_rel_file(&asset_abs, &root_clean, &output_dir) {
+                    Ok((rel, bytes)) => {
+                        assets_copied.push(rel);
+                        total_bytes += bytes;
+                    }
+                    Err(e) => return CallToolResult::error(e),
+                }
+            }
+            _ => missing_assets.push(asset),
+        }
+    }
+
+    let mut executable_copied = false;
+    if include_executable
+        && let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_name) = exe_path.file_name()
+    {
+        let dst = output_dir.join(exe_name);
+        if let Ok(bytes) = fs::copy(&exe_path, &dst) {
+            executable_copied = true;
+            total_bytes += bytes;
+        }
+    }
+
+    CallToolResult::json(&json!({
+        "success": true,
+        "output_dir": output_dir_str,
+        "entry_chapter": entry_str,
+        "chapters_copied": chapters_copied,
+        "assets_copied": assets_copied,
+        "missing_assets": missing_assets,
+        "executable_copied": executable_copied,
+        "total_bytes": total_bytes
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2022,20 +2281,20 @@ mod tests {
             let one_of = tool.input_schema["properties"]["actions"]["items"]["oneOf"]
                 .as_array()
                 .expect("actions items must define oneOf");
-            assert_eq!(one_of.len(), 13, "tool={}", tool_name);
+            assert_eq!(one_of.len(), 14, "tool={}", tool_name);
         }
 
         let update_tool = defs.iter().find(|t| t.name == "update_action").expect("update_action exists");
         let update_one_of = update_tool.input_schema["properties"]["action"]["oneOf"]
             .as_array()
             .expect("update_action must define oneOf");
-        assert_eq!(update_one_of.len(), 13);
+        assert_eq!(update_one_of.len(), 14);
 
         let save_tool = defs.iter().find(|t| t.name == "save_chapter").expect("save_chapter exists");
         let save_one_of = save_tool.input_schema["properties"]["chapter"]["properties"]["actions"]["items"]["oneOf"]
             .as_array()
             .expect("save_chapter actions items must define oneOf");
-        assert_eq!(save_one_of.len(), 13);
+        assert_eq!(save_one_of.len(), 14);
     }
 
     #[test]
@@ -2587,5 +2846,67 @@ mod tests {
             .find(|n| n["kind"] == "jump_if")
             .expect("jump_if node expected");
         assert_eq!(jump_if_node["outgoing_targets"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_export_bundle_collects_chained_chapters_and_assets() {
+        let dir = TempWorkspaceDir::new("mcp_export_bundle");
+        let src_dir = dir.join_rel("src");
+        let out_dir = dir.join_rel("out");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let ch1_path = format!("{}/ch1.json", src_dir);
+        let ch2_path = format!("{}/ch2.json", src_dir);
+        let proj_path = format!("{}/project.json", src_dir);
+
+        assert!(!tool_save_project(&json!({
+            "path": proj_path,
+            "project": {
+                "title": "BundleTest",
+                "start_chapter": ch1_path,
+                "characters": [],
+                "chapters": [ch1_path, ch2_path]
+            }
+        }))
+        .is_error);
+
+        assert!(!tool_create_chapter(&json!({
+            "path": ch1_path,
+            "title": "Ch1",
+            "actions": [
+                { "SetBackground": { "image_path": "assets/test/backgrounds/school_gate.png", "transition": "FadeToBlack" } },
+                { "LoadChapter": { "chapter_path": ch2_path } }
+            ]
+        }))
+        .is_error);
+
+        assert!(!tool_create_chapter(&json!({
+            "path": ch2_path,
+            "title": "Ch2",
+            "actions": [
+                { "Dialogue": { "speaker_name": "Alice", "text": "Hallo!", "audio_path": "assets/test/audio/voice/alice_hello.ogg" } },
+                { "SetBackground": { "image_path": "assets/missing_bundle_bg.png" } }
+            ]
+        }))
+        .is_error);
+
+        // Reject root export
+        assert!(tool_export_bundle(&json!({ "output_dir": ".", "entry_chapter": ch1_path })).is_error);
+
+        let res = tool_export_bundle(&json!({
+            "output_dir": out_dir,
+            "project_path": proj_path,
+            "include_project": true,
+            "include_executable": false
+        }));
+        assert!(!res.is_error, "err: {}", res.content[0].text);
+        let val: Value = serde_json::from_str(&res.content[0].text).unwrap();
+        assert_eq!(val["chapters_copied"].as_array().unwrap().len(), 2);
+        assert_eq!(val["assets_copied"].as_array().unwrap().len(), 2);
+        assert_eq!(val["missing_assets"], json!(["assets/missing_bundle_bg.png"]));
+        assert!(Path::new(&format!("{}/{}", out_dir, ch1_path)).exists());
+        assert!(Path::new(&format!("{}/{}", out_dir, ch2_path)).exists());
+        assert!(Path::new(&format!("{}/{}", out_dir, proj_path)).exists());
+        assert!(Path::new(&format!("{}/assets/test/backgrounds/school_gate.png", out_dir)).exists());
     }
 }

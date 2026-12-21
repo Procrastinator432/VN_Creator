@@ -189,15 +189,78 @@ impl Condition {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransitionEffect {
+    #[default]
+    Fade,
+    Instant,
+    FadeToBlack,
+}
+
+impl TransitionEffect {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fade => "Crossfade",
+            Self::Instant => "Sofort",
+            Self::FadeToBlack => "Über Schwarz",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEffectKind {
+    Shake,
+    FlashWhite,
+    FlashRed,
+}
+
+impl ScreenEffectKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Shake => "Shake",
+            Self::FlashWhite => "Weißer Blitz",
+            Self::FlashRed => "Roter Blitz",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CharacterPosition {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+impl CharacterPosition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Left => "Links",
+            Self::Center => "Mitte",
+            Self::Right => "Rechts",
+        }
+    }
+}
+
+fn default_effect_duration() -> f32 {
+    0.4
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum Action {
-    SetBackground { image_path: String },
+    SetBackground {
+        image_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition: Option<TransitionEffect>,
+    },
     ShowCharacter {
         character_id: String,
         #[serde(default)]
         image_path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expression: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<CharacterPosition>,
     },
     HideCharacter { character_id: String },
     Dialogue { speaker_name: Option<String>, text: String, audio_path: Option<String> },
@@ -210,6 +273,11 @@ pub enum Action {
     SetVar { name: String, value: VarValue },
     AddVar { name: String, delta: i64 },
     JumpIf { condition: Condition, target_label: String },
+    ScreenEffect {
+        effect: ScreenEffectKind,
+        #[serde(default = "default_effect_duration")]
+        duration_secs: f32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -224,6 +292,8 @@ pub struct ChoiceOption {
 pub struct ActiveCharacter {
     pub id: String,
     pub image_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<CharacterPosition>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -268,11 +338,15 @@ mod tests {
                 aspect_ratio: Some(AspectRatio::Auto),
             }),
             actions: vec![
-                Action::SetBackground { image_path: "bg.png".to_string() },
+                Action::SetBackground {
+                    image_path: "bg.png".to_string(),
+                    transition: Some(TransitionEffect::FadeToBlack),
+                },
                 Action::ShowCharacter {
                     character_id: "alice".to_string(),
                     image_path: "a.png".to_string(),
                     expression: Some("happy".to_string()),
+                    position: Some(CharacterPosition::Left),
                 },
                 Action::HideCharacter { character_id: "alice".to_string() },
                 Action::Dialogue {
@@ -306,6 +380,10 @@ mod tests {
                         value: VarValue::Int(2),
                     },
                     target_label: "lbl".to_string(),
+                },
+                Action::ScreenEffect {
+                    effect: ScreenEffectKind::Shake,
+                    duration_secs: 0.5,
                 },
             ],
         };
@@ -388,8 +466,35 @@ mod tests {
                 character_id: "alice".to_string(),
                 image_path: "assets/a.png".to_string(),
                 expression: None,
+                position: None,
             }
         );
+    }
+
+    #[test]
+    fn test_transition_and_position_legacy_deserialization() {
+        let bg_json = r#"{"SetBackground":{"image_path":"bg.png"}}"#;
+        let bg: Action = serde_json::from_str(bg_json).unwrap();
+        assert_eq!(
+            bg,
+            Action::SetBackground {
+                image_path: "bg.png".to_string(),
+                transition: None,
+            }
+        );
+
+        let eff_json = r#"{"ScreenEffect":{"effect":"FlashWhite"}}"#;
+        let eff: Action = serde_json::from_str(eff_json).unwrap();
+        assert_eq!(
+            eff,
+            Action::ScreenEffect {
+                effect: ScreenEffectKind::FlashWhite,
+                duration_secs: 0.4,
+            }
+        );
+
+        assert_eq!(TransitionEffect::default(), TransitionEffect::Fade);
+        assert_eq!(CharacterPosition::default(), CharacterPosition::Center);
     }
 
     #[test]

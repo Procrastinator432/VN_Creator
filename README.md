@@ -8,8 +8,8 @@ Zusätzlich verfügt VN Creator über einen integrierten **Model Context Protoco
 
 ## Features
 
-- **Editor:** Erstelle Kapitel, Dialoge, Charaktere (inkl. optionaler Rahmen-Bilder via `character_frame_image` & `expression`), Variablen/Bedingungen, Entscheidungen und Folgekapitel — inkl. **Undo/Redo**, **Duplizieren**, **Live-Validierung** und **„▶ Ab dieser Aktion testen“**.
-- **Player:** Spiele deine erstellten Kapitel ab, inkl. Text-Animationen, Audio (Musik, Voice, SFX), Variablen & bedingten Choices, **Klick-zum-Weiterlesen**, **Auto-Read**, **Skip-Modus** sowie 16:9-Querformat und 9:16-Portrait/Hochformat.
+- **Editor:** Erstelle Kapitel, Dialoge, Charaktere (inkl. optionaler Rahmen-Bilder via `character_frame_image`, `expression` & `position`), Übergänge (`Fade`, `Instant`, `FadeToBlack`), Bildschirm-Effekte (`Shake`, `FlashWhite`, `FlashRed`), Variablen/Bedingungen, Entscheidungen und Folgekapitel — inkl. **Undo/Redo**, **Duplizieren**, **Live-Validierung** und **„▶ Ab dieser Aktion testen“**.
+- **Player:** Spiele deine erstellten Kapitel ab, inkl. Text-Animationen, Szenenübergängen, Bildschirm-Effekten, **Multi-Charakter-Bühne (3+)** mit individuellen Fades, Audio (Musik, Voice, SFX), Variablen & bedingten Choices, **Quick-Save/Load (`F5`/`F9`) & 3 Save-Slots**, **Klick-zum-Weiterlesen**, **Auto-Read**, **Skip-Modus** sowie 16:9-Querformat und 9:16-Portrait/Hochformat.
 - **Settings:** Anpassbare Tastenkürzel und globale Lautstärke.
 - **Hilfe:** Integriertes Hilfesystem.
 - **MCP Server (KI-Integration):** Standardisierter MCP-Server (JSON-RPC über stdio) zur vollständigen Steuerung des Studios durch KI-Agenten.
@@ -83,7 +83,7 @@ Oder direkt mit dem kompilierten Binary:
 }
 ```
 
-### Verfügbare MCP Tools (19 Tools)
+### Verfügbare MCP Tools (20 Tools)
 
 | Tool | Beschreibung | Parameter |
 |---|---|---|
@@ -103,6 +103,7 @@ Oder direkt mit dem kompilierten Binary:
 | `list_assets` | Listet alle Medien in `assets/` auf (Hintergründe, Charakter-Sprites, Rahmen-Bilder, Musik, SFX, Stimmen). | `category` *(all, backgrounds, characters, frames, music, voices, sfx)* |
 | `import_asset` | Kopiert eine Bild- oder Audiodatei innerhalb des Workspaces in den passenden `assets/`-Ordner (inkl. Dateiendungs-Prüfung). | `source_path`, `category`, `target_name` *(optional)*, `overwrite` *(optional)* |
 | `bind_voice_lines` | Ordnet mehreren `Dialogue`-Aktionen gesammelt Voice-Audio-Dateien zu (oder entfernt sie mit `null`). | `path`, `bindings` |
+| `export_bundle` | Exportiert ein spielbares Bundle (Startkapitel + erreichbare Folgekapitel, optional `project.json`, referenzierte Assets & Executable). | `output_dir`, `entry_chapter` *(opt.)*, `project_path` *(opt.)*, `include_project`, `include_executable` |
 | `launch_player` | Startet den VN-Player in einem neuen Fenster mit dem angegebenen Kapitel zur sofortigen Vorschau. | `path` *(erforderlich)* |
 | `launch_editor` | Startet den VN-Editor in einem neuen Fenster (optional mit Kapitel). | `path` *(optional)* |
 | `get_settings` | Liefert die aktuellen Einstellungen der App (Lautstärken, Shortcuts). | *(keine)* |

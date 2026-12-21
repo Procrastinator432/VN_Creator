@@ -172,7 +172,7 @@ pub fn validate_chapter_data_with_project(
                         check_asset_exists(audio, Some(idx), "Voice-Audio", base_dir, &mut issues);
                     }
             }
-            Action::SetBackground { image_path } => {
+            Action::SetBackground { image_path, .. } => {
                 if image_path.trim().is_empty() {
                     issues.push(ValidationIssue {
                         severity: "warning".to_string(),
@@ -184,7 +184,7 @@ pub fn validate_chapter_data_with_project(
                     check_asset_exists(image_path, Some(idx), "Hintergrundbild", base_dir, &mut issues);
                 }
             }
-            Action::ShowCharacter { character_id, image_path, expression } => {
+            Action::ShowCharacter { character_id, image_path, expression, .. } => {
                 if character_id.trim().is_empty() {
                     issues.push(ValidationIssue {
                         severity: "warning".to_string(),
@@ -318,6 +318,18 @@ pub fn validate_chapter_data_with_project(
                     });
                 }
                 jump_targets.push((target_label.clone(), idx));
+            }
+            Action::ScreenEffect { duration_secs, .. } => {
+                if !duration_secs.is_finite() || *duration_secs <= 0.0 || *duration_secs > 10.0 {
+                    issues.push(ValidationIssue {
+                        severity: "warning".to_string(),
+                        action_index: Some(idx),
+                        message: format!(
+                            "Aktion #{}: ScreenEffect duration_secs ({}) sollte zwischen 0.05 und 10.0 Sekunden liegen.",
+                            idx, duration_secs
+                        ),
+                    });
+                }
             }
         }
     }
@@ -610,7 +622,7 @@ mod tests {
             theme: None,
             actions: vec![
                 Action::Label { name: "a".to_string() },
-                Action::SetBackground { image_path: "".to_string() },
+                Action::SetBackground { image_path: "".to_string(), transition: None },
                 Action::Jump { target_label: "a".to_string() },
             ],
         };
@@ -725,8 +737,8 @@ mod tests {
             theme: None,
             actions: vec![
                 Action::Dialogue { speaker_name: None, text: "   ".to_string(), audio_path: None },
-                Action::SetBackground { image_path: "".to_string() },
-                Action::ShowCharacter { character_id: "".to_string(), image_path: "".to_string(), expression: None },
+                Action::SetBackground { image_path: "".to_string(), transition: None },
+                Action::ShowCharacter { character_id: "".to_string(), image_path: "".to_string(), expression: None, position: None },
                 Action::HideCharacter { character_id: "".to_string() },
                 Action::PlaySound { audio_path: "".to_string() },
             ],
@@ -757,6 +769,7 @@ mod tests {
                     character_id: "alice".to_string(),
                     image_path: "assets/test/characters/alice_happy.png".to_string(),
                     expression: None,
+                    position: None,
                 },
                 Action::HideCharacter { character_id: "alice".to_string() },
             ],
@@ -814,16 +827,19 @@ mod tests {
                     character_id: "alice".to_string(),
                     image_path: "".to_string(),
                     expression: Some("happy".to_string()),
+                    position: None,
                 },
                 Action::ShowCharacter {
                     character_id: "alice".to_string(),
                     image_path: "".to_string(),
                     expression: Some("angry".to_string()),
+                    position: None,
                 },
                 Action::ShowCharacter {
                     character_id: "unknown_char".to_string(),
                     image_path: "".to_string(),
                     expression: Some("happy".to_string()),
+                    position: None,
                 },
             ],
         };
@@ -890,5 +906,23 @@ mod tests {
         assert!(res.issues.iter().any(|i| i.message.contains("SetVar Variablenname")));
         assert!(res.issues.iter().any(|i| i.message.contains("AddVar Variablenname")));
         assert!(res.issues.iter().any(|i| i.message.contains("JumpIf Bedingungs-Variable")));
+    }
+
+    #[test]
+    fn test_screen_effect_duration_validation() {
+        use crate::models::ScreenEffectKind;
+
+        let chapter = Chapter {
+            title: "Fx".to_string(),
+            theme: None,
+            actions: vec![
+                Action::ScreenEffect { effect: ScreenEffectKind::Shake, duration_secs: 0.4 },
+                Action::ScreenEffect { effect: ScreenEffectKind::FlashRed, duration_secs: 0.0 },
+                Action::ScreenEffect { effect: ScreenEffectKind::FlashWhite, duration_secs: 20.0 },
+            ],
+        };
+        let res = validate_chapter_data(&chapter, None);
+        assert!(res.valid);
+        assert_eq!(res.warnings_count, 2);
     }
 }

@@ -508,7 +508,7 @@ mod tests {
         let resp = handle_request(&req).expect("Expected response");
         let res = resp.result.expect("Expected result");
         let tools = res["tools"].as_array().expect("Tools must be an array");
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 20);
 
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
@@ -531,6 +531,7 @@ mod tests {
             "upsert_character",
             "import_asset",
             "bind_voice_lines",
+            "export_bundle",
         ] {
             assert!(names.contains(&expected), "missing tool {}", expected);
         }

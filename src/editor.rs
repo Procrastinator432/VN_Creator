@@ -1,6 +1,6 @@
 use eframe::egui;
 use crate::mcp::validation::{validate_chapter_data_with_project, ValidationResult};
-use crate::models::{Chapter, Action, Theme, ChoiceOption, AspectRatio, CompareOp, Condition, ProjectManifest, VarValue};
+use crate::models::{Chapter, Action, Theme, ChoiceOption, AspectRatio, CompareOp, Condition, ProjectManifest, VarValue, CharacterPosition, ScreenEffectKind, TransitionEffect};
 use crate::settings::Settings;
 use std::path::PathBuf;
 use std::collections::HashMap;
@@ -556,7 +556,7 @@ impl VnEditor {
                     if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name(&name).save_file() {
                         for action in &mut chapter.actions {
                             match action {
-                                Action::SetBackground { image_path } => Self::process_asset_path(image_path, "assets/pictures/backgrounds"),
+                                Action::SetBackground { image_path, .. } => Self::process_asset_path(image_path, "assets/pictures/backgrounds"),
                                 Action::ShowCharacter { image_path, .. } => Self::process_asset_path(image_path, "assets/pictures/characters"),
                                 Action::HideCharacter { .. } => {},
                                 Action::Label { .. } => {},
@@ -566,6 +566,7 @@ impl VnEditor {
                                 Action::SetVar { .. } => {},
                                 Action::AddVar { .. } => {},
                                 Action::JumpIf { .. } => {},
+                                Action::ScreenEffect { .. } => {},
                                 Action::Dialogue { audio_path, .. } => Self::process_optional_asset_path(audio_path, "assets/audio/voices"),
                                 Action::PlayMusic { audio_path } => Self::process_asset_path(audio_path, "assets/audio/music"),
                                 Action::PlaySound { audio_path } => Self::process_asset_path(audio_path, "assets/audio/sfx"),
@@ -771,8 +772,8 @@ impl VnEditor {
                 }
                 
                 let mut added_action = None;
-                if ui.button("➕ BG").clicked() || trigger_add_bg { added_action = Some(Action::SetBackground { image_path: String::new() }); }
-                if ui.button("➕ Char").clicked() || trigger_add_char { added_action = Some(Action::ShowCharacter { character_id: String::new(), image_path: String::new(), expression: None }); }
+                if ui.button("➕ BG").clicked() || trigger_add_bg { added_action = Some(Action::SetBackground { image_path: String::new(), transition: None }); }
+                if ui.button("➕ Char").clicked() || trigger_add_char { added_action = Some(Action::ShowCharacter { character_id: String::new(), image_path: String::new(), expression: None, position: None }); }
                 if ui.button("➖ Hide Char").clicked() || trigger_add_hide_char { added_action = Some(Action::HideCharacter { character_id: String::new() }); }
                 if ui.button("➕ Dialog").clicked() || trigger_add_dialogue { added_action = Some(Action::Dialogue { speaker_name: None, text: String::new(), audio_path: None }); }
                 if ui.button("➕ Musik").clicked() || trigger_add_music { added_action = Some(Action::PlayMusic { audio_path: String::new() }); }
@@ -787,6 +788,12 @@ impl VnEditor {
                     added_action = Some(Action::JumpIf {
                         condition: Condition { var: String::new(), op: CompareOp::Eq, value: VarValue::Bool(true) },
                         target_label: String::new(),
+                    });
+                }
+                if ui.button("✨ Effekt").clicked() {
+                    added_action = Some(Action::ScreenEffect {
+                        effect: ScreenEffectKind::Shake,
+                        duration_secs: 0.4,
                     });
                 }
                 
@@ -867,6 +874,7 @@ impl VnEditor {
                                         Action::SetVar { .. } => ui.label("🚩 Variable setzen"),
                                         Action::AddVar { .. } => ui.label("➕ Variable ändern"),
                                         Action::JumpIf { .. } => ui.label("🔀 Bedingter Sprung"),
+                                        Action::ScreenEffect { .. } => ui.label("✨ Bildschirm-Effekt"),
                                     };
                                     if !action_issues.is_empty() {
                                         let badge = if has_err {
@@ -894,9 +902,42 @@ impl VnEditor {
                                 if !is_collapsed {
                                     ui.separator();
                                     match &mut chapter.actions[index] {
-                                        Action::SetBackground { image_path } => Self::path_edit_with_browser(ui, "Pfad:", image_path, "assets/pictures/backgrounds"),
-                                        Action::ShowCharacter { character_id, image_path, expression } => {
-                                            ui.horizontal(|ui| { ui.label("ID:"); ui.text_edit_singleline(character_id); });
+                                        Action::SetBackground { image_path, transition } => {
+                                            Self::path_edit_with_browser(ui, "Pfad:", image_path, "assets/pictures/backgrounds");
+                                            ui.horizontal(|ui| {
+                                                ui.label("Übergang:");
+                                                let current = transition.unwrap_or_default();
+                                                egui::ComboBox::from_id_salt(format!("bg_trans_{}", index))
+                                                    .selected_text(current.as_str())
+                                                    .show_ui(ui, |ui| {
+                                                        for t in [TransitionEffect::Fade, TransitionEffect::Instant, TransitionEffect::FadeToBlack] {
+                                                            if ui.selectable_label(current == t, t.as_str()).clicked() {
+                                                                *transition = Some(t);
+                                                            }
+                                                        }
+                                                    });
+                                            });
+                                        }
+                                        Action::ShowCharacter { character_id, image_path, expression, position } => {
+                                            ui.horizontal(|ui| {
+                                                ui.label("ID:");
+                                                ui.text_edit_singleline(character_id);
+                                                ui.label("Position:");
+                                                let pos_label = position.map(|p| p.as_str()).unwrap_or("Auto");
+                                                egui::ComboBox::from_id_salt(format!("char_pos_{}", index))
+                                                    .selected_text(pos_label)
+                                                    .width(80.0)
+                                                    .show_ui(ui, |ui| {
+                                                        if ui.selectable_label(position.is_none(), "Auto").clicked() {
+                                                            *position = None;
+                                                        }
+                                                        for p in [CharacterPosition::Left, CharacterPosition::Center, CharacterPosition::Right] {
+                                                            if ui.selectable_label(*position == Some(p), p.as_str()).clicked() {
+                                                                *position = Some(p);
+                                                            }
+                                                        }
+                                                    });
+                                            });
                                             Self::optional_text_edit(ui, "Ausdruck:", expression);
                                             Self::path_edit_with_browser(ui, "Pfad:", image_path, "assets/pictures/characters");
                                         }
@@ -1028,6 +1069,24 @@ impl VnEditor {
                                                 }
                                             });
                                         }
+                                        Action::ScreenEffect { effect, duration_secs } => {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Effekt:");
+                                                egui::ComboBox::from_id_salt(format!("fx_kind_{}", index))
+                                                    .selected_text(effect.as_str())
+                                                    .show_ui(ui, |ui| {
+                                                        for kind in [
+                                                            ScreenEffectKind::Shake,
+                                                            ScreenEffectKind::FlashWhite,
+                                                            ScreenEffectKind::FlashRed,
+                                                        ] {
+                                                            ui.selectable_value(effect, kind, kind.as_str());
+                                                        }
+                                                    });
+                                                ui.label("Dauer:");
+                                                ui.add(egui::DragValue::new(duration_secs).range(0.05..=10.0).speed(0.05).suffix(" s"));
+                                            });
+                                        }
                                     }
                                 }
                             });
@@ -1089,7 +1148,7 @@ mod tests {
             title: "Test".to_string(),
             theme: None,
             actions: vec![
-                Action::SetBackground { image_path: "assets/pictures/bg.png".to_string() },
+                Action::SetBackground { image_path: "assets/pictures/bg.png".to_string(), transition: None },
                 Action::Dialogue { speaker_name: None, text: "Hi".to_string(), audio_path: None },
             ],
         };
