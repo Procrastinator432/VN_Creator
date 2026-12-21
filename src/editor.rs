@@ -7,6 +7,7 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
 pub struct VnEditor {
     pub chapter: Chapter,
+    last_saved_chapter: Chapter,
     pub collapsed_states: Vec<bool>,
     pub selected_action: Option<usize>,
     pub error_message: Option<String>,
@@ -19,18 +20,21 @@ struct AudioEditorCtx<'a> {
     stream: Option<&'a MixerDeviceSink>,
     player: &'a mut Option<Player>,
     durations: &'a mut HashMap<String, String>,
+    volume: f32,
 }
 
 impl VnEditor {
     pub fn new() -> Self {
         let stream_handle = DeviceSinkBuilder::open_default_sink().ok();
         let player = stream_handle.as_ref().map(|s| Player::connect_new(s.mixer()));
+        let empty_chapter = Chapter {
+            title: String::new(),
+            theme: None,
+            actions: vec![],
+        };
         Self {
-            chapter: Chapter {
-                title: String::new(),
-                theme: None,
-                actions: vec![],
-            },
+            chapter: empty_chapter.clone(),
+            last_saved_chapter: empty_chapter,
             collapsed_states: vec![],
             selected_action: None,
             error_message: None,
@@ -43,8 +47,13 @@ impl VnEditor {
     pub fn with_chapter(chapter: Chapter) -> Self {
         let mut editor = Self::new();
         editor.collapsed_states = vec![false; chapter.actions.len()];
+        editor.last_saved_chapter = chapter.clone();
         editor.chapter = chapter;
         editor
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.chapter != self.last_saved_chapter
     }
 
     fn color_edit(ui: &mut egui::Ui, label: &str, color_opt: &mut Option<[u8; 4]>) {
@@ -86,12 +95,16 @@ impl VnEditor {
         }
 
         if let Some(picked_path) = dialog.pick_file() {
-            let path_str = picked_path.to_string_lossy().to_string();
-            return if let Some(index) = path_str.find("assets") {
-                Some(path_str[index..].replace("\\", "/"))
-            } else {
-                Some(path_str.replace("\\", "/"))
+            if let Ok(cwd) = std::env::current_dir()
+                && let Ok(rel) = picked_path.strip_prefix(&cwd)
+            {
+                return Some(rel.to_string_lossy().replace('\\', "/"));
             }
+            if let Some(pos) = picked_path.components().position(|c| c.as_os_str() == "assets") {
+                let rel: PathBuf = picked_path.components().skip(pos).collect();
+                return Some(rel.to_string_lossy().replace('\\', "/"));
+            }
+            return Some(picked_path.to_string_lossy().replace('\\', "/"));
         }
         None
     }
@@ -169,23 +182,37 @@ impl VnEditor {
             if !path_string.trim().is_empty() {
                 if ui.button("▶").clicked()
                     && let (Some(stream), Some(player)) = (ctx.stream, &mut ctx.player)
-                    && let Ok(file) = std::fs::File::open(&*path_string) {
-                        *player = Player::connect_new(stream.mixer());
-                        if let Ok(src) = Decoder::try_from(file) { player.append(src); }
+                    && let Ok(file) = std::fs::File::open(&*path_string)
+                {
+                    let new_player = Player::connect_new(stream.mixer());
+                    new_player.set_volume(ctx.volume);
+                    if let Ok(src) = Decoder::try_from(file) {
+                        new_player.append(src);
                     }
+                    *player = new_player;
+                }
+                if ui.button("⏹").clicked()
+                    && let Some(player) = &ctx.player
+                {
+                    player.stop();
+                }
 
-                if !ctx.durations.contains_key(path_string) {
-                    let dur_str = if let Ok(file) = std::fs::File::open(&*path_string) {
-                        if let Ok(src) = Decoder::try_from(file) {
-                            if let Some(d) = src.total_duration() { format!("{:02}:{:02}", d.as_secs() / 60, d.as_secs() % 60) }
-                            else { "??:??".to_string() }
-                        } else { "Err".to_string() }
-                    } else { "Err".to_string() };
+                if !ctx.durations.contains_key(path_string)
+                    && let Ok(file) = std::fs::File::open(&*path_string)
+                    && let Ok(src) = Decoder::try_from(file)
+                {
+                    let dur_str = if let Some(d) = src.total_duration() {
+                        format!("{:02}:{:02}", d.as_secs() / 60, d.as_secs() % 60)
+                    } else {
+                        "??:??".to_string()
+                    };
                     ctx.durations.insert(path_string.clone(), dur_str);
                 }
 
                 if let Some(d_str) = ctx.durations.get(path_string) {
                     ui.label(egui::RichText::new(format!("⏱ {}", d_str)).weak());
+                } else {
+                    ui.label(egui::RichText::new("⚠ Datei?").color(egui::Color32::YELLOW));
                 }
             }
         });
@@ -210,9 +237,40 @@ impl VnEditor {
         if path.exists() {
             let _ = std::fs::create_dir_all(target_folder);
             if let Some(file_name) = path.file_name() {
-                let mut target = PathBuf::from(target_folder);
-                target.push(file_name);
-                if std::fs::copy(path, &target).is_ok() { *original_path = target.to_string_lossy().replace("\\", "/"); }
+                let mut target = PathBuf::from(target_folder).join(file_name);
+                let src_canon = std::fs::canonicalize(path).ok();
+                if target.exists() {
+                    if let (Some(src), Ok(dst)) = (src_canon.as_ref(), std::fs::canonicalize(&target))
+                        && src == &dst
+                    {
+                        *original_path = target.to_string_lossy().replace('\\', "/");
+                        return;
+                    }
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("asset");
+                    let ext = path.extension().and_then(|s| s.to_str());
+                    let mut counter = 1usize;
+                    loop {
+                        let candidate_name = match ext {
+                            Some(e) => format!("{}_{}.{}", stem, counter, e),
+                            None => format!("{}_{}", stem, counter),
+                        };
+                        let candidate = PathBuf::from(target_folder).join(candidate_name);
+                        if !candidate.exists() {
+                            target = candidate;
+                            break;
+                        }
+                        if let (Some(src), Ok(dst)) = (src_canon.as_ref(), std::fs::canonicalize(&candidate))
+                            && src == &dst
+                        {
+                            *original_path = candidate.to_string_lossy().replace('\\', "/");
+                            return;
+                        }
+                        counter += 1;
+                    }
+                }
+                if std::fs::copy(path, &target).is_ok() {
+                    *original_path = target.to_string_lossy().replace('\\', "/");
+                }
             }
         }
     }
@@ -245,23 +303,28 @@ impl VnEditor {
         let mut trigger_delete = false;
         
         let binds = &settings.keybindings;
-        if binds.editor_save.is_pressed(ui) { trigger_save = true; }
-        if binds.editor_add_bg.is_pressed(ui) { trigger_add_bg = true; }
-        if binds.editor_add_char.is_pressed(ui) { trigger_add_char = true; }
-        if binds.editor_add_hide_char.is_pressed(ui) { trigger_add_hide_char = true; }
-        if binds.editor_add_dialogue.is_pressed(ui) { trigger_add_dialogue = true; }
-        if binds.editor_add_music.is_pressed(ui) { trigger_add_music = true; }
-        if binds.editor_add_sfx.is_pressed(ui) { trigger_add_sfx = true; }
-        if binds.editor_add_label.is_pressed(ui) { trigger_add_label = true; }
-        if binds.editor_add_jump.is_pressed(ui) { trigger_add_jump = true; }
-        if binds.editor_add_choice.is_pressed(ui) { trigger_add_choice = true; }
-        if binds.editor_select_up.is_pressed(ui) { trigger_select_up = true; }
-        if binds.editor_select_down.is_pressed(ui) { trigger_select_down = true; }
-        if binds.editor_move_up.is_pressed(ui) { trigger_move_up = true; }
-        if binds.editor_move_down.is_pressed(ui) { trigger_move_down = true; }
-        if binds.editor_delete_action.is_pressed(ui) { trigger_delete = true; }
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        if binds.editor_save.is_pressed(ui) && (!typing || binds.editor_save.ctrl || binds.editor_save.alt) {
+            trigger_save = true;
+        }
+        if !typing {
+            if binds.editor_add_bg.is_pressed(ui) { trigger_add_bg = true; }
+            if binds.editor_add_char.is_pressed(ui) { trigger_add_char = true; }
+            if binds.editor_add_hide_char.is_pressed(ui) { trigger_add_hide_char = true; }
+            if binds.editor_add_dialogue.is_pressed(ui) { trigger_add_dialogue = true; }
+            if binds.editor_add_music.is_pressed(ui) { trigger_add_music = true; }
+            if binds.editor_add_sfx.is_pressed(ui) { trigger_add_sfx = true; }
+            if binds.editor_add_label.is_pressed(ui) { trigger_add_label = true; }
+            if binds.editor_add_jump.is_pressed(ui) { trigger_add_jump = true; }
+            if binds.editor_add_choice.is_pressed(ui) { trigger_add_choice = true; }
+            if binds.editor_select_up.is_pressed(ui) { trigger_select_up = true; }
+            if binds.editor_select_down.is_pressed(ui) { trigger_select_down = true; }
+            if binds.editor_move_up.is_pressed(ui) { trigger_move_up = true; }
+            if binds.editor_move_down.is_pressed(ui) { trigger_move_down = true; }
+            if binds.editor_delete_action.is_pressed(ui) { trigger_delete = true; }
+        }
 
-        let VnEditor { chapter, collapsed_states, selected_action, error_message, _audio_stream, audio_player, audio_durations } = self;
+        let VnEditor { chapter, last_saved_chapter, collapsed_states, selected_action, error_message, _audio_stream, audio_player, audio_durations } = self;
 
         if let Some(err) = error_message {
             let mut close = false;
@@ -327,6 +390,7 @@ impl VnEditor {
                                 Action::Label { .. } => {},
                                 Action::Jump { .. } => {},
                                 Action::Choice { .. } => {},
+                                Action::LoadChapter { .. } => {},
                                 Action::Dialogue { audio_path, .. } => Self::process_optional_asset_path(audio_path, "assets/audio/voices"),
                                 Action::PlayMusic { audio_path } => Self::process_asset_path(audio_path, "assets/audio/music"),
                                 Action::PlaySound { audio_path } => Self::process_asset_path(audio_path, "assets/audio/sfx"),
@@ -339,6 +403,8 @@ impl VnEditor {
                             Ok(json_str) => {
                                 if let Err(e) = std::fs::write(&path, json_str) {
                                     *error_message = Some(format!("Fehler beim Speichern der Datei:\n\n{}", e));
+                                } else {
+                                    *last_saved_chapter = chapter.clone();
                                 }
                             }
                             Err(e) => {
@@ -352,7 +418,8 @@ impl VnEditor {
                         match std::fs::read_to_string(&path) {
                             Ok(s) => match serde_json::from_str::<Chapter>(&s) {
                                 Ok(loaded) => {
-                                    *chapter = loaded;
+                                    *chapter = loaded.clone();
+                                    *last_saved_chapter = loaded;
                                     *collapsed_states = vec![false; chapter.actions.len()];
                                     *selected_action = None;
                                     audio_durations.clear();
@@ -366,15 +433,6 @@ impl VnEditor {
                             }
                         }
                     }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let is_vert = ui.ctx().content_rect().height() > ui.ctx().content_rect().width();
-                    let toggle_txt = if is_vert { "🖥 Fenster: 16:9 Querformat" } else { "📱 Fenster: 9:16 Hochformat" };
-                    if ui.button(toggle_txt).clicked() {
-                        let sz = if is_vert { egui::vec2(1200.0, 800.0) } else { egui::vec2(450.0, 800.0) };
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
-                    }
-                });
             });
         });
 
@@ -464,7 +522,7 @@ impl VnEditor {
                 
                 let mut added_action = None;
                 if ui.button("➕ BG").clicked() || trigger_add_bg { added_action = Some(Action::SetBackground { image_path: String::new() }); }
-                if ui.button("➕ Char").clicked() || trigger_add_char { added_action = Some(Action::ShowCharacter { character_id: String::new(), image_path: String::new() }); }
+                if ui.button("➕ Char").clicked() || trigger_add_char { added_action = Some(Action::ShowCharacter { character_id: String::new(), image_path: String::new(), expression: None }); }
                 if ui.button("➖ Hide Char").clicked() || trigger_add_hide_char { added_action = Some(Action::HideCharacter { character_id: String::new() }); }
                 if ui.button("➕ Dialog").clicked() || trigger_add_dialogue { added_action = Some(Action::Dialogue { speaker_name: None, text: String::new(), audio_path: None }); }
                 if ui.button("➕ Musik").clicked() || trigger_add_music { added_action = Some(Action::PlayMusic { audio_path: String::new() }); }
@@ -472,6 +530,7 @@ impl VnEditor {
                 if ui.button("🏷 Label").clicked() || trigger_add_label { added_action = Some(Action::Label { name: String::new() }); }
                 if ui.button("↪ Jump").clicked() || trigger_add_jump { added_action = Some(Action::Jump { target_label: String::new() }); }
                 if ui.button("❓ Choice").clicked() || trigger_add_choice { added_action = Some(Action::Choice { question: String::new(), options: vec![] }); }
+                if ui.button("📖 Kapitel").clicked() { added_action = Some(Action::LoadChapter { chapter_path: String::new() }); }
                 
                 if let Some(act) = added_action {
                     if let Some(sel) = selected_action {
@@ -501,6 +560,7 @@ impl VnEditor {
                 stream: _audio_stream.as_ref(),
                 player: audio_player,
                 durations: audio_durations,
+                volume: settings.volume_master,
             };
 
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -534,6 +594,7 @@ impl VnEditor {
                                         Action::Label { .. } => ui.label("🏷 Label"),
                                         Action::Jump { .. } => ui.label("↪ Jump"),
                                         Action::Choice { .. } => ui.label("❓ Entscheidung"),
+                                        Action::LoadChapter { .. } => ui.label("📖 Folgekapitel"),
                                     };
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if ui.button("❌").clicked() { action_to_delete = Some(index); }
@@ -545,8 +606,9 @@ impl VnEditor {
                                     ui.separator();
                                     match &mut chapter.actions[index] {
                                         Action::SetBackground { image_path } => Self::path_edit_with_browser(ui, "Pfad:", image_path, "assets/pictures/backgrounds"),
-                                        Action::ShowCharacter { character_id, image_path } => {
+                                        Action::ShowCharacter { character_id, image_path, expression } => {
                                             ui.horizontal(|ui| { ui.label("ID:"); ui.text_edit_singleline(character_id); });
+                                            Self::optional_text_edit(ui, "Ausdruck:", expression);
                                             Self::path_edit_with_browser(ui, "Pfad:", image_path, "assets/pictures/characters");
                                         }
                                         Action::HideCharacter { character_id } => {
@@ -610,6 +672,21 @@ impl VnEditor {
                                         Action::PlaySound { audio_path } => {
                                             Self::audio_path_edit_with_browser(ui, "SFX-Pfad:", audio_path, "assets/audio/sfx", &mut audio_ctx);
                                         }
+                                        Action::LoadChapter { chapter_path } => {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Kapitel-JSON:");
+                                                ui.text_edit_singleline(chapter_path);
+                                                if ui.button("📂 Wahl").clicked()
+                                                    && let Some(picked) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file()
+                                                {
+                                                    let rel = std::env::current_dir()
+                                                        .ok()
+                                                        .and_then(|cwd| picked.strip_prefix(&cwd).ok().map(PathBuf::from))
+                                                        .unwrap_or(picked);
+                                                    *chapter_path = rel.to_string_lossy().replace('\\', "/");
+                                                }
+                                            });
+                                        }
                                     }
                                 }
                             });
@@ -656,7 +733,7 @@ mod tests {
         };
         let editor = VnEditor::with_chapter(chapter);
         assert_eq!(editor.collapsed_states.len(), 2);
-        assert_eq!(editor.collapsed_states[0], false);
+        assert!(!editor.collapsed_states[0]);
         assert_eq!(editor.chapter.actions.len(), 2);
     }
 
@@ -672,5 +749,47 @@ mod tests {
         let mut path = String::new();
         VnEditor::process_asset_path(&mut path, "assets/pictures/backgrounds");
         assert!(path.is_empty());
+    }
+
+    #[test]
+    fn test_editor_dirty_tracking() {
+        let mut editor = VnEditor::new();
+        assert!(!editor.is_dirty());
+        editor.chapter.title = "Geändert".to_string();
+        assert!(editor.is_dirty());
+
+        let saved_editor = VnEditor::with_chapter(editor.chapter.clone());
+        assert!(!saved_editor.is_dirty());
+    }
+
+    #[test]
+    fn test_process_asset_path_avoids_overwrite() {
+        let unique = format!(
+            "vn_creator_asset_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base_dir = std::env::temp_dir().join(unique);
+        let src_dir = base_dir.join("src");
+        let dst_dir = base_dir.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let existing = dst_dir.join("pic.png");
+        std::fs::write(&existing, b"existing-content").unwrap();
+
+        let incoming = src_dir.join("pic.png");
+        std::fs::write(&incoming, b"new-content").unwrap();
+
+        let mut path_str = incoming.to_string_lossy().to_string();
+        VnEditor::process_asset_path(&mut path_str, dst_dir.to_str().unwrap());
+
+        assert!(path_str.ends_with("pic_1.png"), "Expected suffix collision avoidance, got: {}", path_str);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing-content");
+        assert_eq!(std::fs::read(&path_str).unwrap(), b"new-content");
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

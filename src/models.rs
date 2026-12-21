@@ -1,4 +1,86 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+pub struct ProjectManifest {
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub start_chapter: Option<String>,
+    #[serde(default)]
+    pub default_theme: Option<Theme>,
+    #[serde(default)]
+    pub characters: Vec<CharacterProfile>,
+    #[serde(default)]
+    pub chapters: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+pub struct CharacterProfile {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub name_color: Option<[u8; 4]>,
+    #[serde(default)]
+    pub default_sprite: Option<String>,
+    #[serde(default)]
+    pub expressions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub voice_profile: Option<String>,
+}
+
+impl ProjectManifest {
+    pub fn load_from(path: &Path) -> Option<Self> {
+        let content = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&content).ok()
+    }
+
+    pub fn load_default() -> Option<Self> {
+        Self::load_from(Path::new("project.json"))
+    }
+
+    pub fn find_character(&self, id_or_name: &str) -> Option<&CharacterProfile> {
+        let target = id_or_name.trim().to_lowercase();
+        if target.is_empty() {
+            return None;
+        }
+        self.characters.iter().find(|c| {
+            c.id.to_lowercase() == target || c.display_name.to_lowercase() == target
+        })
+    }
+
+    pub fn resolve_character_sprite(
+        &self,
+        character_id: &str,
+        image_path: &str,
+        expression: Option<&str>,
+    ) -> String {
+        if !image_path.trim().is_empty() {
+            return image_path.to_string();
+        }
+        if let Some(profile) = self.find_character(character_id) {
+            if let Some(expr) = expression.map(str::trim).filter(|e| !e.is_empty())
+                && let Some((_, sprite)) = profile
+                    .expressions
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(expr))
+                && !sprite.trim().is_empty()
+            {
+                return sprite.clone();
+            }
+            if let Some(default_sprite) = profile
+                .default_sprite
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                return default_sprite.to_string();
+            }
+        }
+        String::new()
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct Chapter {
@@ -40,7 +122,13 @@ pub struct Theme {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum Action {
     SetBackground { image_path: String },
-    ShowCharacter { character_id: String, image_path: String },
+    ShowCharacter {
+        character_id: String,
+        #[serde(default)]
+        image_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expression: Option<String>,
+    },
     HideCharacter { character_id: String },
     Dialogue { speaker_name: Option<String>, text: String, audio_path: Option<String> },
     PlayMusic { audio_path: String },
@@ -48,6 +136,7 @@ pub enum Action {
     Label { name: String },
     Jump { target_label: String },
     Choice { question: String, options: Vec<ChoiceOption> },
+    LoadChapter { chapter_path: String },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -73,4 +162,129 @@ pub struct SaveState {
     pub current_text: String,
     pub history: Vec<(Option<String>, String)>,
     pub current_bgm: Option<String>,
+    #[serde(default)]
+    pub waiting_for_choice: Option<(String, Vec<ChoiceOption>)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aspect_ratio_default_and_as_str() {
+        assert_eq!(AspectRatio::default(), AspectRatio::Landscape);
+        assert!(!AspectRatio::Landscape.as_str().is_empty());
+        assert!(!AspectRatio::Portrait.as_str().is_empty());
+        assert!(!AspectRatio::Auto.as_str().is_empty());
+    }
+
+    #[test]
+    fn test_all_action_variants_serde_roundtrip() {
+        let chapter = Chapter {
+            title: "Roundtrip".to_string(),
+            theme: Some(Theme {
+                textbox_color: Some([10, 20, 30, 200]),
+                frame_color: Some([255, 255, 255, 255]),
+                show_character_frames: Some(true),
+                show_textbox_frame: Some(false),
+                character_frame_image: Some("assets/pictures/frames/f.png".to_string()),
+                aspect_ratio: Some(AspectRatio::Auto),
+            }),
+            actions: vec![
+                Action::SetBackground { image_path: "bg.png".to_string() },
+                Action::ShowCharacter {
+                    character_id: "alice".to_string(),
+                    image_path: "a.png".to_string(),
+                    expression: Some("happy".to_string()),
+                },
+                Action::HideCharacter { character_id: "alice".to_string() },
+                Action::Dialogue {
+                    speaker_name: Some("Alice".to_string()),
+                    text: "Hallo!".to_string(),
+                    audio_path: Some("v.ogg".to_string()),
+                },
+                Action::PlayMusic { audio_path: "m.ogg".to_string() },
+                Action::PlaySound { audio_path: "s.wav".to_string() },
+                Action::Label { name: "lbl".to_string() },
+                Action::Jump { target_label: "lbl".to_string() },
+                Action::Choice {
+                    question: "Weiter?".to_string(),
+                    options: vec![ChoiceOption {
+                        text: "Ja".to_string(),
+                        target_label: "lbl".to_string(),
+                    }],
+                },
+                Action::LoadChapter { chapter_path: "chapter_2.json".to_string() },
+            ],
+        };
+
+        let json = serde_json::to_string(&chapter).expect("serialize chapter");
+        let back: Chapter = serde_json::from_str(&json).expect("deserialize chapter");
+        assert_eq!(back, chapter);
+    }
+
+    #[test]
+    fn test_project_manifest_sprite_resolution_and_find() {
+        let mut expressions = BTreeMap::new();
+        expressions.insert("happy".to_string(), "assets/pictures/characters/alice_happy.png".to_string());
+        expressions.insert("sad".to_string(), "assets/pictures/characters/alice_sad.png".to_string());
+
+        let project = ProjectManifest {
+            title: "Demo Projekt".to_string(),
+            description: Some("Test".to_string()),
+            start_chapter: Some("kapitel_1.json".to_string()),
+            default_theme: None,
+            characters: vec![CharacterProfile {
+                id: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                name_color: Some([120, 200, 255, 255]),
+                default_sprite: Some("assets/pictures/characters/alice_neutral.png".to_string()),
+                expressions,
+                voice_profile: Some("lilynn".to_string()),
+            }],
+            chapters: vec!["kapitel_1.json".to_string()],
+        };
+
+        assert!(project.find_character("ALICE").is_some());
+        assert_eq!(
+            project.resolve_character_sprite("alice", "custom.png", Some("happy")),
+            "custom.png"
+        );
+        assert_eq!(
+            project.resolve_character_sprite("alice", "", Some("HAPPY")),
+            "assets/pictures/characters/alice_happy.png"
+        );
+        assert_eq!(
+            project.resolve_character_sprite("alice", "", Some("unknown")),
+            "assets/pictures/characters/alice_neutral.png"
+        );
+        assert_eq!(
+            project.resolve_character_sprite("bob", "", Some("happy")),
+            ""
+        );
+    }
+
+    #[test]
+    fn test_show_character_legacy_json_without_expression() {
+        let legacy = r#"{"ShowCharacter":{"character_id":"alice","image_path":"assets/a.png"}}"#;
+        let parsed: Action = serde_json::from_str(legacy).expect("legacy ShowCharacter parses");
+        assert_eq!(
+            parsed,
+            Action::ShowCharacter {
+                character_id: "alice".to_string(),
+                image_path: "assets/a.png".to_string(),
+                expression: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_load_chapter_serde_roundtrip() {
+        let action = Action::LoadChapter {
+            chapter_path: "chapters/ch2.json".to_string(),
+        };
+        let json = serde_json::to_string(&action).unwrap();
+        let back: Action = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, action);
+    }
 }

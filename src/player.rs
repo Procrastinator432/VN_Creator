@@ -1,10 +1,12 @@
+use std::collections::HashSet;
 use eframe::egui;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
-use crate::models::{Chapter, Action, ActiveCharacter, ChoiceOption, SaveState, AspectRatio};
+use crate::models::{Chapter, Action, ActiveCharacter, ChoiceOption, ProjectManifest, SaveState, AspectRatio, Theme};
 use crate::settings::Settings;
 
 pub struct VnPlayer {
     chapter: Chapter,
+    project: Option<ProjectManifest>,
     current_index: usize,
 
     current_background: Option<String>,
@@ -20,6 +22,7 @@ pub struct VnPlayer {
 
     is_loading: bool,
     preload_uris: Vec<String>,
+    failed_assets: Vec<String>,
 
     is_finished: bool,
 
@@ -34,44 +37,90 @@ pub struct VnPlayer {
     sfx_player: Option<Player>,
     
     current_bgm: Option<String>,
-    pub settings: Settings,
     pub is_in_menu: bool,
+    pub error_message: Option<String>,
     
     bg_fade: f32,
     char_fade: f32,
     has_applied_initial_aspect: bool,
+    layout_override: Option<AspectRatio>,
 }
 
 impl VnPlayer {
-    pub fn new(chapter: Chapter) -> Self {
+    fn collect_preload_uris(chapter: &Chapter, project: Option<&ProjectManifest>) -> Vec<String> {
+        let mut preload_uris = Vec::new();
+        let effective_theme = chapter
+            .theme
+            .as_ref()
+            .or_else(|| project.and_then(|p| p.default_theme.as_ref()));
+        if let Some(theme) = effective_theme
+            && let Some(frame_path) = &theme.character_frame_image
+            && !frame_path.trim().is_empty()
+        {
+            let uri = format!("file://{}", frame_path);
+            if !preload_uris.contains(&uri) {
+                preload_uris.push(uri);
+            }
+        }
+        for action in &chapter.actions {
+            match action {
+                Action::SetBackground { image_path } if !image_path.trim().is_empty() => {
+                    let uri = format!("file://{}", image_path);
+                    if !preload_uris.contains(&uri) {
+                        preload_uris.push(uri);
+                    }
+                }
+                Action::ShowCharacter {
+                    character_id,
+                    image_path,
+                    expression,
+                } => {
+                    let resolved = project
+                        .map(|p| {
+                            p.resolve_character_sprite(
+                                character_id,
+                                image_path,
+                                expression.as_deref(),
+                            )
+                        })
+                        .unwrap_or_else(|| image_path.clone());
+                    if !resolved.trim().is_empty() {
+                        let uri = format!("file://{}", resolved);
+                        if !preload_uris.contains(&uri) {
+                            preload_uris.push(uri);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        preload_uris
+    }
+
+    fn effective_theme(&self) -> Option<&Theme> {
+        self.chapter
+            .theme
+            .as_ref()
+            .or_else(|| self.project.as_ref().and_then(|p| p.default_theme.as_ref()))
+    }
+
+    fn create_empty(
+        chapter: Chapter,
+        settings: &Settings,
+        project: Option<ProjectManifest>,
+    ) -> Self {
         let stream_handle = DeviceSinkBuilder::open_default_sink().ok();
 
         let voice_player = stream_handle.as_ref().map(|s| Player::connect_new(s.mixer()));
         let bgm_player = stream_handle.as_ref().map(|s| Player::connect_new(s.mixer()));
         let sfx_player = stream_handle.as_ref().map(|s| Player::connect_new(s.mixer()));
 
-        let mut preload_uris = Vec::new();
-        if let Some(theme) = &chapter.theme
-            && let Some(frame_path) = &theme.character_frame_image {
-                let uri = format!("file://{}", frame_path);
-                if !preload_uris.contains(&uri) { preload_uris.push(uri); }
-            }
-        for action in &chapter.actions {
-            match action {
-                Action::SetBackground { image_path } => {
-                    let uri = format!("file://{}", image_path);
-                    if !preload_uris.contains(&uri) { preload_uris.push(uri); }
-                }
-                Action::ShowCharacter { image_path, .. } => {
-                    let uri = format!("file://{}", image_path);
-                    if !preload_uris.contains(&uri) { preload_uris.push(uri); }
-                }
-                _ => {}
-            }
-        }
+        let preload_uris = Self::collect_preload_uris(&chapter, project.as_ref());
+        let is_loading = !preload_uris.is_empty();
 
-        let mut vn_player = Self {
+        let vn_player = Self {
             chapter,
+            project,
             current_index: 0,
             current_background: None,
             current_bg_aspect: 16.0 / 9.0,
@@ -80,8 +129,9 @@ impl VnPlayer {
             current_text: String::new(),
             text_elapsed_time: 0.0,
             text_target_duration: 0.0,
-            is_loading: true,
+            is_loading,
             preload_uris,
+            failed_assets: Vec::new(),
             is_finished: false,
             history: Vec::new(),
             show_history: false,
@@ -91,20 +141,39 @@ impl VnPlayer {
             bgm_player,
             sfx_player,
             current_bgm: None,
-            settings: Settings::load(),
             is_in_menu: false,
+            error_message: None,
             bg_fade: 1.0,
             char_fade: 1.0,
             has_applied_initial_aspect: false,
+            layout_override: None,
         };
 
-        vn_player.apply_volumes();
-        vn_player.process_actions_until_dialogue();
+        vn_player.apply_volumes(settings);
         vn_player
     }
 
-    pub fn from_save(save: SaveState) -> Self {
-        let mut player = Self::new(save.chapter);
+    pub fn new(chapter: Chapter) -> Self {
+        let settings = Settings::load();
+        Self::new_with_settings(chapter, &settings)
+    }
+
+    pub fn new_with_settings(chapter: Chapter, settings: &Settings) -> Self {
+        Self::new_with_project(chapter, settings, ProjectManifest::load_default())
+    }
+
+    pub fn new_with_project(
+        chapter: Chapter,
+        settings: &Settings,
+        project: Option<ProjectManifest>,
+    ) -> Self {
+        let mut vn_player = Self::create_empty(chapter, settings, project);
+        vn_player.process_actions_until_dialogue(settings);
+        vn_player
+    }
+
+    pub fn from_save(save: SaveState, settings: &Settings) -> Self {
+        let mut player = Self::create_empty(save.chapter, settings, ProjectManifest::load_default());
         player.current_index = save.current_index;
         player.current_background = save.current_background;
         player.current_bg_aspect = save.current_bg_aspect;
@@ -113,15 +182,17 @@ impl VnPlayer {
         player.current_text = save.current_text;
         player.history = save.history;
         player.current_bgm = save.current_bgm.clone();
+        player.waiting_for_choice = save.waiting_for_choice;
         
         if let Some(bgm) = &player.current_bgm
+            && !bgm.trim().is_empty()
             && let Some(bgm_player) = &player.bgm_player
             && let Ok(file) = std::fs::File::open(bgm)
             && let Ok(source) = Decoder::try_from(file) {
                 bgm_player.append(source.repeat_infinite());
             }
         
-        player.is_loading = true;
+        player.is_loading = !player.preload_uris.is_empty();
         player
     }
 
@@ -136,27 +207,63 @@ impl VnPlayer {
             current_text: self.current_text.clone(),
             history: self.history.clone(),
             current_bgm: self.current_bgm.clone(),
+            waiting_for_choice: self.waiting_for_choice.clone(),
         }
     }
 
     pub fn chapter_aspect(&self) -> Option<AspectRatio> {
-        self.chapter.theme.as_ref().and_then(|t| t.aspect_ratio)
+        self.effective_theme().and_then(|t| t.aspect_ratio)
     }
 
-    fn apply_volumes(&self) {
-        let master = self.settings.volume_master;
+    pub fn set_layout_override(&mut self, aspect: AspectRatio) {
+        self.layout_override = Some(aspect);
+    }
+
+    fn apply_volumes(&self, settings: &Settings) {
+        let master = settings.volume_master;
         if let Some(bgm) = &self.bgm_player {
-            bgm.set_volume(self.settings.volume_bgm * master);
+            bgm.set_volume(settings.volume_bgm * master);
         }
         if let Some(sfx) = &self.sfx_player {
-            sfx.set_volume(self.settings.volume_sfx * master);
+            sfx.set_volume(settings.volume_sfx * master);
         }
         if let Some(audio) = &self.audio_player {
-            audio.set_volume(self.settings.volume_voice * master);
+            audio.set_volume(settings.volume_voice * master);
         }
     }
 
-    fn process_actions_until_dialogue(&mut self) {
+    fn pause_audio(&self) {
+        if let Some(bgm) = &self.bgm_player { bgm.pause(); }
+        if let Some(sfx) = &self.sfx_player { sfx.pause(); }
+        if let Some(voice) = &self.audio_player { voice.pause(); }
+    }
+
+    fn resume_audio(&self) {
+        if let Some(bgm) = &self.bgm_player { bgm.play(); }
+        if let Some(sfx) = &self.sfx_player { sfx.play(); }
+        if let Some(voice) = &self.audio_player { voice.play(); }
+    }
+
+    fn find_label_index(&self, target_label: &str) -> Option<usize> {
+        self.chapter.actions.iter().position(|act| {
+            matches!(act, Action::Label { name } if name == target_label)
+        })
+    }
+
+    fn compute_visible_char_count(&self) -> usize {
+        let total_chars = self.current_text.chars().count();
+        if self.text_target_duration > 0.0 && self.text_elapsed_time < self.text_target_duration {
+            let ratio = (self.text_elapsed_time / self.text_target_duration).clamp(0.0, 1.0);
+            (total_chars as f32 * ratio).floor() as usize
+        } else {
+            total_chars
+        }
+    }
+
+    fn process_actions_until_dialogue(&mut self, settings: &Settings) {
+        let mut visited_jumps = HashSet::new();
+        let mut chapter_hops = 0usize;
+
         while self.current_index < self.chapter.actions.len() {
             let action = &self.chapter.actions[self.current_index];
 
@@ -171,11 +278,16 @@ impl VnPlayer {
                     self.bg_fade = 0.0;
                     self.current_index += 1;
                 }
-                Action::ShowCharacter { character_id, image_path } => {
+                Action::ShowCharacter { character_id, image_path, expression } => {
+                    let resolved_path = self
+                        .project
+                        .as_ref()
+                        .map(|p| p.resolve_character_sprite(character_id, image_path, expression.as_deref()))
+                        .unwrap_or_else(|| image_path.clone());
                     self.active_characters.retain(|c| c.id != *character_id);
                     self.active_characters.push(ActiveCharacter {
                         id: character_id.clone(),
-                        image_path: image_path.clone(),
+                        image_path: resolved_path,
                     });
                     self.char_fade = 0.0;
                     self.current_index += 1;
@@ -187,7 +299,7 @@ impl VnPlayer {
                 Action::PlayMusic { audio_path } => {
                     if let Some(sink) = &self._audio_stream {
                         self.bgm_player = Some(Player::connect_new(sink.mixer()));
-                        self.apply_volumes();
+                        self.apply_volumes(settings);
                         if !audio_path.trim().is_empty() {
                             self.current_bgm = Some(audio_path.clone());
                             if let Ok(file) = std::fs::File::open(audio_path)
@@ -204,7 +316,7 @@ impl VnPlayer {
                 Action::PlaySound { audio_path } => {
                     if let Some(sink) = &self._audio_stream {
                         self.sfx_player = Some(Player::connect_new(sink.mixer()));
-                        self.apply_volumes();
+                        self.apply_volumes(settings);
                         if !audio_path.trim().is_empty()
                             && let Ok(file) = std::fs::File::open(audio_path)
                             && let Ok(source) = Decoder::try_from(file)
@@ -218,16 +330,19 @@ impl VnPlayer {
                     self.current_index += 1;
                 }
                 Action::Jump { target_label } => {
-                    let mut found = false;
-                    for (i, act) in self.chapter.actions.iter().enumerate() {
-                        if let Action::Label { name } = act
-                            && name == target_label {
-                                self.current_index = i;
-                                found = true;
-                                break;
-                            }
+                    if !visited_jumps.insert(self.current_index) {
+                        self.error_message = Some(format!(
+                            "Endlosschleife erkannt bei Jump zu Label '{}' (Aktion #{}).",
+                            target_label, self.current_index
+                        ));
+                        self.is_finished = true;
+                        break;
                     }
-                    if !found { self.current_index += 1; }
+                    if let Some(target_idx) = self.find_label_index(target_label) {
+                        self.current_index = target_idx;
+                    } else {
+                        self.current_index += 1;
+                    }
                 }
                 Action::Choice { question, options } => {
                     self.waiting_for_choice = Some((question.clone(), options.clone()));
@@ -243,33 +358,79 @@ impl VnPlayer {
                     self.current_text = text.clone();
                     self.text_elapsed_time = 0.0;
                     self.history.push((speaker_name.clone(), text.clone()));
-                    self.text_target_duration = text.len() as f32 * 0.035;
+                    self.text_target_duration = text.chars().count() as f32 * 0.035;
 
-                    if let Some(path) = audio_path {
-                        if let Ok(file_for_dur) = std::fs::File::open(path)
-                            && let Ok(src) = Decoder::try_from(file_for_dur)
-                            && let Some(duration) = src.total_duration() {
-                                let dur_secs = duration.as_secs_f32();
-                                if dur_secs >= 10.0 {
-                                    self.text_target_duration = (dur_secs - 1.5_f32).max(0.1_f32);
-                                } else {
-                                    self.text_target_duration = (dur_secs * 0.85_f32).max(0.1_f32);
-                                }
+                    if let Some(path) = audio_path
+                        && !path.trim().is_empty()
+                        && let Ok(file) = std::fs::File::open(path)
+                        && let Ok(source) = Decoder::try_from(file)
+                    {
+                        if let Some(duration) = source.total_duration() {
+                            let dur_secs = duration.as_secs_f32();
+                            if dur_secs >= 10.0 {
+                                self.text_target_duration = (dur_secs - 1.5_f32).max(0.1_f32);
+                            } else {
+                                self.text_target_duration = (dur_secs * 0.85_f32).max(0.1_f32);
                             }
+                        }
 
                         if let Some(sink) = &self._audio_stream {
-                            self.audio_player = Some(Player::connect_new(sink.mixer()));
-                            self.apply_volumes();
-                            if let Ok(file) = std::fs::File::open(path)
-                                && let Ok(source) = Decoder::try_from(file)
-                                && let Some(voice) = &self.audio_player {
-                                    voice.append(source);
-                                }
+                            let voice = Player::connect_new(sink.mixer());
+                            voice.set_volume(settings.volume_voice * settings.volume_master);
+                            voice.append(source);
+                            self.audio_player = Some(voice);
                         }
                     }
 
-                    self.text_target_duration /= self.settings.text_speed_multiplier;
+                    self.text_target_duration /= settings.text_speed_multiplier.max(0.05);
                     break;
+                }
+                Action::LoadChapter { chapter_path } => {
+                    let next_path = chapter_path.clone();
+                    if next_path.trim().is_empty() {
+                        self.current_index += 1;
+                        continue;
+                    }
+                    if chapter_hops >= 16 {
+                        self.error_message = Some(format!(
+                            "Kapitel-Wechsellimit (16) erreicht bei '{}' – mögliche Endlosschleife.",
+                            next_path
+                        ));
+                        self.is_finished = true;
+                        break;
+                    }
+                    match std::fs::read_to_string(&next_path) {
+                        Ok(content) => match serde_json::from_str::<Chapter>(&content) {
+                            Ok(next_chapter) => {
+                                chapter_hops += 1;
+                                self.chapter = next_chapter;
+                                self.current_index = 0;
+                                self.active_characters.clear();
+                                self.waiting_for_choice = None;
+                                self.failed_assets.clear();
+                                visited_jumps.clear();
+                                self.has_applied_initial_aspect = false;
+                                self.preload_uris = Self::collect_preload_uris(&self.chapter, self.project.as_ref());
+                                self.is_loading = !self.preload_uris.is_empty();
+                            }
+                            Err(e) => {
+                                self.error_message = Some(format!(
+                                    "Fehler beim Parsen des Folgekapitels '{}':\n\n{}",
+                                    next_path, e
+                                ));
+                                self.is_finished = true;
+                                break;
+                            }
+                        },
+                        Err(e) => {
+                            self.error_message = Some(format!(
+                                "Konnte Folgekapitel '{}' nicht laden:\n\n{}",
+                                next_path, e
+                            ));
+                            self.is_finished = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -279,9 +440,99 @@ impl VnPlayer {
         }
     }
 
-    fn next_action(&mut self) {
+    fn next_action(&mut self, settings: &Settings) {
         self.current_index += 1;
-        self.process_actions_until_dialogue();
+        self.process_actions_until_dialogue(settings);
+    }
+
+    fn choose_option(&mut self, target_label: &str, settings: &Settings) {
+        self.waiting_for_choice = None;
+        if let Some(target_idx) = self.find_label_index(target_label) {
+            self.current_index = target_idx;
+        } else {
+            self.current_index += 1;
+        }
+        self.process_actions_until_dialogue(settings);
+    }
+
+    fn draw_error_modal(&mut self, ui: &mut egui::Ui) {
+        if let Some(err) = &self.error_message {
+            let mut close = false;
+            egui::Window::new("❌ Fehler")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ui.ctx(), |ui| {
+                    ui.label(egui::RichText::new(err).color(egui::Color32::LIGHT_RED));
+                    ui.add_space(15.0);
+                    ui.vertical_centered(|ui| {
+                        if ui.button("OK").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if close {
+                self.error_message = None;
+            }
+        }
+    }
+
+    fn draw_textbox_body(&self, ui: &mut egui::Ui, settings: &Settings, is_vertical: bool) -> (bool, bool) {
+        let mut skip_text = false;
+        let mut advance_chapter = false;
+        let binds = &settings.keybindings;
+
+        ui.vertical(|ui| {
+            if let Some(speaker) = &self.current_speaker {
+                let name_color = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.find_character(speaker))
+                    .and_then(|prof| prof.name_color)
+                    .map(|c| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
+                    .unwrap_or(egui::Color32::from_rgb(100, 200, 255));
+                let text = egui::RichText::new(speaker).color(name_color);
+                ui.heading(if is_vertical { text.size(20.0) } else { text });
+            } else {
+                let text = egui::RichText::new("Erzähler").italics().color(egui::Color32::GRAY);
+                ui.heading(if is_vertical { text.size(18.0) } else { text });
+            }
+
+            ui.add_space(if is_vertical { 8.0 } else { 10.0 });
+
+            let total_chars = self.current_text.chars().count();
+            let visible_chars = self.compute_visible_char_count();
+            let visible_text: String = self.current_text.chars().take(visible_chars).collect();
+
+            let footer_h = 44.0;
+            let text_max_h = (ui.available_height() - footer_h).max(40.0);
+            let font_size = if is_vertical { 18.0 } else { 20.0 };
+
+            egui::ScrollArea::vertical()
+                .id_salt(if is_vertical { "dialogue_scroll_v" } else { "dialogue_scroll_h" })
+                .max_height(text_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(&visible_text).size(font_size));
+                });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
+                if self.waiting_for_choice.is_none() && !self.is_in_menu {
+                    let advance_pressed = binds.player_advance.is_pressed(ui);
+                    let skip_pressed = binds.player_skip.is_pressed(ui);
+
+                    if visible_chars < total_chars {
+                        if ui.button("⏭ Überspringen").clicked() || skip_pressed {
+                            skip_text = true;
+                        }
+                    } else if ui.button("Weiter ➡").clicked() || advance_pressed {
+                        advance_chapter = true;
+                    }
+                }
+            });
+        });
+
+        (skip_text, advance_chapter)
     }
 
     fn draw_portrait_column(
@@ -398,64 +649,111 @@ impl VnPlayer {
 }
 
 impl VnPlayer {
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        let menu_key_pressed = settings.keybindings.global_menu.is_pressed(ui);
+        let mut menu_closed_this_frame = false;
+
         if self.is_in_menu {
+            let mut loaded_save = None;
             egui::Window::new("Pausenmenü")
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
                     ui.vertical_centered(|ui| {
-                        self.settings.ui(ui);
+                        if settings.ui(ui) {
+                            self.apply_volumes(settings);
+                        }
                         
                         ui.add_space(20.0);
                         if ui.button(egui::RichText::new("💾 Spielstand speichern").size(18.0)).clicked()
                             && let Some(path) = rfd::FileDialog::new().add_filter("Save", &["json"]).set_file_name("save.json").save_file() {
                                 let save = self.export_save();
-                                if let Ok(json_str) = serde_json::to_string_pretty(&save) {
-                                    let _ = std::fs::write(path, json_str);
+                                match serde_json::to_string_pretty(&save) {
+                                    Ok(json_str) => {
+                                        if let Err(e) = std::fs::write(&path, json_str) {
+                                            self.error_message = Some(format!("Fehler beim Speichern von '{}':\n\n{}", path.display(), e));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        self.error_message = Some(format!("Fehler bei der Serialisierung:\n\n{}", e));
+                                    }
                                 }
                             }
                         if ui.button(egui::RichText::new("📂 Spielstand laden").size(18.0)).clicked()
-                            && let Some(path) = rfd::FileDialog::new().add_filter("Save", &["json"]).pick_file()
-                                && let Ok(s) = std::fs::read_to_string(path)
-                                    && let Ok(save) = serde_json::from_str::<SaveState>(&s) {
-                                        *self = VnPlayer::from_save(save);
+                            && let Some(path) = rfd::FileDialog::new().add_filter("Save", &["json"]).pick_file() {
+                                match std::fs::read_to_string(&path) {
+                                    Ok(s) => match serde_json::from_str::<SaveState>(&s) {
+                                        Ok(save) => {
+                                            loaded_save = Some(save);
+                                        }
+                                        Err(e) => {
+                                            self.error_message = Some(format!("Fehler beim Parsen von '{}':\n\n{}", path.display(), e));
+                                        }
+                                    },
+                                    Err(e) => {
+                                        self.error_message = Some(format!("Konnte Spielstand '{}' nicht öffnen:\n\n{}", path.display(), e));
                                     }
+                                }
+                            }
                         ui.add_space(20.0);
-                        if ui.button(egui::RichText::new("▶ Weiterlesen").size(20.0)).clicked() || self.settings.keybindings.global_menu.is_pressed(ui) {
+                        if ui.button(egui::RichText::new("▶ Weiterlesen").size(20.0)).clicked()
+                            || (menu_key_pressed && settings.waiting_for_key.is_none())
+                        {
                             self.is_in_menu = false;
+                            self.resume_audio();
+                            menu_closed_this_frame = true;
                         }
                     });
                 });
+
+            if let Some(save) = loaded_save {
+                *self = VnPlayer::from_save(save, settings);
+            }
         }
 
-        let binds = &self.settings.keybindings;
-
         if self.is_loading {
-            let mut loaded_count = 0;
+            let mut ready_count = 0;
+            let mut failed_count = 0;
             for uri in &self.preload_uris {
-                if let Ok(egui::load::TexturePoll::Ready { .. }) = ui.ctx().try_load_texture(
+                match ui.ctx().try_load_texture(
                     uri, egui::TextureOptions::default(), egui::SizeHint::default()
                 ) {
-                    loaded_count += 1;
+                    Ok(egui::load::TexturePoll::Ready { .. }) => {
+                        ready_count += 1;
+                    }
+                    Ok(egui::load::TexturePoll::Pending { .. }) => {}
+                    Err(_) => {
+                        failed_count += 1;
+                        if !self.failed_assets.contains(uri) {
+                            self.failed_assets.push(uri.clone());
+                        }
+                    }
                 }
             }
 
-            if loaded_count < self.preload_uris.len() {
+            if ready_count + failed_count < self.preload_uris.len() {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         ui.heading("Lade Kapitel...");
                         ui.add_space(20.0);
                         ui.spinner();
                         ui.add_space(10.0);
-                        ui.label(format!("Assets geladen: {} / {}", loaded_count, self.preload_uris.len()));
+                        ui.label(format!("Assets geladen: {} / {}", ready_count + failed_count, self.preload_uris.len()));
                     });
                 });
                 ui.ctx().request_repaint();
+                self.draw_error_modal(ui);
                 return;
             } else {
                 self.is_loading = false;
+                if !self.failed_assets.is_empty() && self.error_message.is_none() {
+                    let list = self.failed_assets.join("\n- ");
+                    self.error_message = Some(format!(
+                        "Folgende Assets konnten nicht geladen werden:\n\n- {}",
+                        list
+                    ));
+                }
             }
         }
 
@@ -463,6 +761,7 @@ impl VnPlayer {
             ui.centered_and_justified(|ui| {
                 ui.heading("Kapitel beendet.");
             });
+            self.draw_error_modal(ui);
             return;
         }
 
@@ -472,21 +771,22 @@ impl VnPlayer {
         self.bg_fade = (self.bg_fade + dt * 2.0).min(1.0);
         self.char_fade = (self.char_fade + dt * 2.0).min(1.0);
 
-        let mut advance_chapter = false;
         let full_rect = ui.max_rect();
         let win_aspect = full_rect.width() / full_rect.height().max(1.0);
-        let is_vertical = match self.chapter.theme.as_ref().and_then(|t| t.aspect_ratio) {
+        let is_window_vertical = win_aspect < 1.0;
+        let effective_aspect = self.layout_override.or_else(|| self.chapter_aspect());
+        let is_vertical = match effective_aspect {
             Some(AspectRatio::Portrait) => true,
             Some(AspectRatio::Landscape) => false,
-            Some(AspectRatio::Auto) | None => win_aspect < 1.0,
+            Some(AspectRatio::Auto) | None => is_window_vertical,
         };
 
         if !self.has_applied_initial_aspect {
             self.has_applied_initial_aspect = true;
-            if let Some(theme) = &self.chapter.theme {
-                if theme.aspect_ratio == Some(AspectRatio::Portrait) && !is_vertical {
+            if let Some(theme) = self.effective_theme() {
+                if theme.aspect_ratio == Some(AspectRatio::Portrait) && !is_window_vertical {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(450.0, 800.0)));
-                } else if theme.aspect_ratio == Some(AspectRatio::Landscape) && is_vertical {
+                } else if theme.aspect_ratio == Some(AspectRatio::Landscape) && is_window_vertical {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1200.0, 800.0)));
                 }
             }
@@ -518,34 +818,18 @@ impl VnPlayer {
         let font_sz = if is_vertical { 15.0 } else { 18.0 };
 
         let log_rect = egui::Rect::from_min_size(full_rect.min + egui::vec2(15.0, 15.0), egui::vec2(btn_w, btn_h));
-        if ui.put(log_rect, egui::Button::new(egui::RichText::new("📜 Log").size(font_sz))).clicked() || binds.player_log.is_pressed(ui) {
+        if ui.put(log_rect, egui::Button::new(egui::RichText::new("📜 Log").size(font_sz))).clicked()
+            || (!self.is_in_menu && settings.keybindings.player_log.is_pressed(ui))
+        {
             self.show_history = !self.show_history;
         }
 
         let menu_rect = egui::Rect::from_min_size(egui::pos2(full_rect.right() - btn_w - 15.0, full_rect.top() + 15.0), egui::vec2(btn_w, btn_h));
-        if ui.put(menu_rect, egui::Button::new(egui::RichText::new("⚙ Menü").size(font_sz))).clicked() || (!self.is_in_menu && binds.global_menu.is_pressed(ui)) {
+        if ui.put(menu_rect, egui::Button::new(egui::RichText::new("⚙ Menü").size(font_sz))).clicked()
+            || (!self.is_in_menu && !menu_closed_this_frame && menu_key_pressed)
+        {
             self.is_in_menu = true;
-            if let Some(bgm) = &self.bgm_player { bgm.pause(); }
-            if let Some(sfx) = &self.sfx_player { sfx.pause(); }
-            if let Some(voice) = &self.audio_player { voice.pause(); }
-        } else if !self.is_in_menu {
-            if let Some(bgm) = &self.bgm_player { bgm.play(); }
-            if let Some(sfx) = &self.sfx_player { sfx.play(); }
-            if let Some(voice) = &self.audio_player { voice.play(); }
-        }
-
-        let toggle_label = if is_vertical { "🖥 16:9" } else { "📱 9:16" };
-        let center_rect = egui::Rect::from_center_size(
-            egui::pos2(full_rect.center().x, full_rect.top() + 15.0 + btn_h / 2.0),
-            egui::vec2(btn_w, btn_h),
-        );
-        if ui.put(center_rect, egui::Button::new(egui::RichText::new(toggle_label).size(font_sz))).clicked() {
-            let target_size = if is_vertical {
-                egui::vec2(1200.0, 800.0)
-            } else {
-                egui::vec2(450.0, 800.0)
-            };
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
+            self.pause_audio();
         }
 
         let textbox_height = if is_vertical {
@@ -561,8 +845,16 @@ impl VnPlayer {
 
         if let Some(speaker) = &self.current_speaker {
             let speaker_lower = speaker.to_lowercase();
+            let speaker_profile_id = self
+                .project
+                .as_ref()
+                .and_then(|p| p.find_character(speaker))
+                .map(|prof| prof.id.to_lowercase());
             for char in &self.active_characters {
-                if char.id.to_lowercase() == speaker_lower {
+                let char_lower = char.id.to_lowercase();
+                if char_lower == speaker_lower
+                    || speaker_profile_id.as_deref() == Some(char_lower.as_str())
+                {
                     active_char = Some(char);
                 } else if inactive_char.is_none() {
                     inactive_char = Some(char);
@@ -580,7 +872,7 @@ impl VnPlayer {
         let mut show_text_frame = false;
         let mut char_frame_image = None;
 
-        if let Some(theme) = &self.chapter.theme {
+        if let Some(theme) = self.effective_theme() {
             if let Some(c) = theme.textbox_color { box_bg = egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]); }
             if let Some(c) = theme.frame_color { frame_color = egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]); }
             if let Some(scf) = theme.show_character_frames { show_char_frames = scf; }
@@ -603,6 +895,7 @@ impl VnPlayer {
         };
 
         let mut skip_text = false;
+        let mut advance_chapter = false;
 
         if is_vertical {
             // Mobiles Hochformat: Charaktere auf der Bühne oberhalb der Textbox
@@ -677,40 +970,9 @@ impl VnPlayer {
                 .stroke(if show_text_frame { egui::Stroke::new(2.0, frame_color) } else { egui::Stroke::NONE })
                 .inner_margin(16.0)
                 .show(&mut text_ui, |ui| {
-                    ui.vertical(|ui| {
-                        if let Some(speaker) = &self.current_speaker {
-                            ui.heading(egui::RichText::new(speaker).color(egui::Color32::from_rgb(100, 200, 255)).size(20.0));
-                        } else {
-                            ui.heading(egui::RichText::new("Erzähler").italics().color(egui::Color32::GRAY).size(18.0));
-                        }
-
-                        ui.add_space(8.0);
-
-                        let mut visible_chars = self.current_text.len();
-                        if self.text_target_duration > 0.0 && self.text_elapsed_time < self.text_target_duration {
-                            let ratio = self.text_elapsed_time / self.text_target_duration;
-                            visible_chars = (self.current_text.len() as f32 * ratio).floor() as usize;
-                            ui.ctx().request_repaint();
-                        }
-
-                        let visible_text: String = self.current_text.chars().take(visible_chars).collect();
-                        ui.label(egui::RichText::new(&visible_text).size(18.0));
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
-                            if self.waiting_for_choice.is_none() && !self.is_in_menu {
-                                let advance_pressed = binds.player_advance.is_pressed(ui);
-                                let skip_pressed = binds.player_skip.is_pressed(ui);
-
-                                if visible_chars < self.current_text.len() {
-                                    if ui.button("⏭ Überspringen").clicked() || skip_pressed {
-                                        skip_text = true;
-                                    }
-                                } else if ui.button("Weiter ➡").clicked() || advance_pressed {
-                                    advance_chapter = true;
-                                }
-                            }
-                        });
-                    });
+                    let (skip, adv) = self.draw_textbox_body(ui, settings, true);
+                    skip_text = skip;
+                    advance_chapter = adv;
                 });
         } else {
             // Querformat: Porträts in Spalten links und rechts der Textbox
@@ -739,41 +1001,9 @@ impl VnPlayer {
                         let mut mid_ui = ui.new_child(egui::UiBuilder::new().max_rect(mid_rect));
 
                         egui::Frame::default().inner_margin(20.0).show(&mut mid_ui, |ui| {
-                            ui.vertical(|ui| {
-                                if let Some(speaker) = &self.current_speaker {
-                                    ui.heading(egui::RichText::new(speaker).color(egui::Color32::from_rgb(100, 200, 255)));
-                                } else {
-                                    ui.heading(egui::RichText::new("Erzähler").italics().color(egui::Color32::GRAY));
-                                }
-
-                                ui.add_space(10.0);
-                                
-                                let mut visible_chars = self.current_text.len();
-                                if self.text_target_duration > 0.0 && self.text_elapsed_time < self.text_target_duration {
-                                    let ratio = self.text_elapsed_time / self.text_target_duration;
-                                    visible_chars = (self.current_text.len() as f32 * ratio).floor() as usize;
-                                    ui.ctx().request_repaint();
-                                }
-                                
-                                let visible_text: String = self.current_text.chars().take(visible_chars).collect();
-                                ui.label(egui::RichText::new(&visible_text).size(20.0));
-
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
-                                    if self.waiting_for_choice.is_none() && !self.is_in_menu {
-                                        
-                                        let advance_pressed = binds.player_advance.is_pressed(ui);
-                                        let skip_pressed = binds.player_skip.is_pressed(ui);
-
-                                        if visible_chars < self.current_text.len() {
-                                            if ui.button("⏭ Überspringen").clicked() || skip_pressed {
-                                                skip_text = true;
-                                            }
-                                        } else if ui.button("Weiter ➡").clicked() || advance_pressed {
-                                            advance_chapter = true;
-                                        }
-                                    }
-                                });
-                            });
+                            let (skip, adv) = self.draw_textbox_body(ui, settings, false);
+                            skip_text = skip;
+                            advance_chapter = adv;
                         });
 
                         self.draw_portrait_column(
@@ -816,18 +1046,7 @@ impl VnPlayer {
                 });
 
             if let Some(label) = choice_made {
-                self.waiting_for_choice = None;
-                let mut found = false;
-                for (i, act) in self.chapter.actions.iter().enumerate() {
-                    if let Action::Label { name } = act
-                        && name == &label {
-                            self.current_index = i;
-                            found = true;
-                            break;
-                        }
-                }
-                if !found { self.current_index += 1; }
-                self.process_actions_until_dialogue();
+                self.choose_option(&label, settings);
             }
         }
 
@@ -868,25 +1087,140 @@ impl VnPlayer {
         }
 
         if advance_chapter && !self.is_in_menu && self.waiting_for_choice.is_none() {
-            self.next_action();
+            self.next_action(settings);
         }
+
+        self.draw_error_modal(ui);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Theme;
+    use crate::models::CharacterProfile;
+    use std::collections::BTreeMap;
 
     #[test]
     fn test_typewriter_duration_math() {
-        let dur_secs = 12.0_f32;
-        let target = (dur_secs - 1.5_f32).max(0.1_f32);
-        assert_eq!(target, 10.5_f32);
+        let chapter = Chapter {
+            title: "Duration".to_string(),
+            theme: None,
+            actions: vec![Action::Dialogue {
+                speaker_name: None,
+                text: "äöüß".to_string(), // 4 chars, 8 UTF-8 bytes
+                audio_path: None,
+            }],
+        };
+        let settings = Settings {
+            text_speed_multiplier: 2.0,
+            ..Settings::default()
+        };
+        let player = VnPlayer::new_with_settings(chapter, &settings);
+        let expected = (4.0_f32 * 0.035_f32) / 2.0_f32;
+        assert!((player.text_target_duration - expected).abs() < 1e-6);
+    }
 
-        let dur_secs = 5.0_f32;
-        let target = (dur_secs * 0.85_f32).max(0.1_f32);
-        assert_eq!(target, 4.25_f32);
+    #[test]
+    fn test_infinite_jump_loop_does_not_hang() {
+        let chapter = Chapter {
+            title: "Loop".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Label { name: "start".to_string() },
+                Action::Jump { target_label: "start".to_string() },
+            ],
+        };
+        let player = VnPlayer::new_with_settings(chapter, &Settings::default());
+        assert!(player.is_finished);
+        assert!(player.error_message.as_deref().is_some_and(|m| m.contains("Endlosschleife")));
+    }
+
+    #[test]
+    fn test_utf8_typewriter_visible_char_count() {
+        let chapter = Chapter {
+            title: "UTF8".to_string(),
+            theme: None,
+            actions: vec![Action::Dialogue {
+                speaker_name: None,
+                text: "Übermäßig groß 😊".to_string(), // 16 chars, >16 bytes
+                audio_path: None,
+            }],
+        };
+        let mut player = VnPlayer::new_with_settings(chapter, &Settings::default());
+        let total_chars = player.current_text.chars().count();
+        assert!(player.current_text.len() > total_chars);
+
+        player.text_target_duration = 1.0;
+        player.text_elapsed_time = 0.5;
+        assert_eq!(player.compute_visible_char_count(), total_chars / 2);
+
+        player.text_elapsed_time = 1.0;
+        assert_eq!(player.compute_visible_char_count(), total_chars);
+    }
+
+    #[test]
+    fn test_save_and_restore_preserves_choice_and_does_not_replay_start() {
+        let chapter = Chapter {
+            title: "ChoiceSave".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Dialogue {
+                    speaker_name: Some("Alice".to_string()),
+                    text: "Intro".to_string(),
+                    audio_path: None,
+                },
+                Action::Choice {
+                    question: "Wohin?".to_string(),
+                    options: vec![
+                        ChoiceOption { text: "Links".to_string(), target_label: "end".to_string() },
+                    ],
+                },
+                Action::Label { name: "end".to_string() },
+                Action::Dialogue {
+                    speaker_name: None,
+                    text: "Ende".to_string(),
+                    audio_path: None,
+                },
+            ],
+        };
+        let settings = Settings::default();
+        let mut player = VnPlayer::new_with_settings(chapter, &settings);
+        player.next_action(&settings);
+        assert!(player.waiting_for_choice.is_some());
+        let history_len = player.history.len();
+
+        let save = player.export_save();
+        let json = serde_json::to_string(&save).unwrap();
+        let loaded_save: SaveState = serde_json::from_str(&json).unwrap();
+        let restored = VnPlayer::from_save(loaded_save, &settings);
+
+        assert_eq!(restored.current_index, 1);
+        assert_eq!(restored.history.len(), history_len);
+        assert_eq!(restored.waiting_for_choice.as_ref().map(|(q, _)| q.as_str()), Some("Wohin?"));
+        assert_eq!(restored.current_text, "Wohin?");
+    }
+
+    #[test]
+    fn test_preloader_skips_empty_paths() {
+        let chapter = Chapter {
+            title: "EmptyAssets".to_string(),
+            theme: Some(Theme {
+                textbox_color: None,
+                frame_color: None,
+                show_character_frames: None,
+                show_textbox_frame: None,
+                character_frame_image: Some("   ".to_string()),
+                aspect_ratio: None,
+            }),
+            actions: vec![
+                Action::SetBackground { image_path: "".to_string() },
+                Action::ShowCharacter { character_id: "a".to_string(), image_path: "  ".to_string(), expression: None },
+                Action::Dialogue { speaker_name: None, text: "Hi".to_string(), audio_path: None },
+            ],
+        };
+        let player = VnPlayer::new_with_settings(chapter, &Settings::default());
+        assert!(player.preload_uris.is_empty());
+        assert!(!player.is_loading);
     }
 
     #[test]
@@ -959,5 +1293,263 @@ mod tests {
         };
         let player = VnPlayer::new(chapter);
         assert_eq!(player.chapter_aspect(), Some(AspectRatio::Portrait));
+    }
+
+    #[test]
+    fn test_character_show_update_and_hide_sequence() {
+        let chapter = Chapter {
+            title: "Chars".to_string(),
+            theme: None,
+            actions: vec![
+                Action::ShowCharacter { character_id: "alice".to_string(), image_path: "a1.png".to_string(), expression: None },
+                Action::ShowCharacter { character_id: "bob".to_string(), image_path: "b1.png".to_string(), expression: None },
+                Action::ShowCharacter { character_id: "alice".to_string(), image_path: "a2.png".to_string(), expression: None },
+                Action::Dialogue { speaker_name: Some("Alice".to_string()), text: "Hi".to_string(), audio_path: None },
+                Action::HideCharacter { character_id: "alice".to_string() },
+                Action::Dialogue { speaker_name: Some("Bob".to_string()), text: "Bye".to_string(), audio_path: None },
+            ],
+        };
+        let settings = Settings::default();
+        let mut player = VnPlayer::new_with_settings(chapter, &settings);
+
+        assert_eq!(player.active_characters.len(), 2);
+        let alice = player.active_characters.iter().find(|c| c.id == "alice").unwrap();
+        assert_eq!(alice.image_path, "a2.png");
+
+        player.next_action(&settings);
+        assert_eq!(player.active_characters.len(), 1);
+        assert_eq!(player.active_characters[0].id, "bob");
+    }
+
+    #[test]
+    fn test_set_background_and_missing_image_aspect_fallback() {
+        let chapter = Chapter {
+            title: "BG".to_string(),
+            theme: None,
+            actions: vec![
+                Action::SetBackground { image_path: "does_not_exist_bg.png".to_string() },
+                Action::Dialogue { speaker_name: None, text: "Szene".to_string(), audio_path: None },
+            ],
+        };
+        let player = VnPlayer::new_with_settings(chapter, &Settings::default());
+        assert_eq!(player.current_background.as_deref(), Some("does_not_exist_bg.png"));
+        assert!((player.current_bg_aspect - (16.0 / 9.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_choice_option_jumps_to_target_and_falls_through_on_missing() {
+        let settings = Settings::default();
+        let chapter = Chapter {
+            title: "Choices".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Choice {
+                    question: "Wohin?".to_string(),
+                    options: vec![
+                        ChoiceOption { text: "A".to_string(), target_label: "lbl_a".to_string() },
+                        ChoiceOption { text: "Fehlend".to_string(), target_label: "missing".to_string() },
+                    ],
+                },
+                Action::Dialogue { speaker_name: None, text: "Fallback".to_string(), audio_path: None },
+                Action::Label { name: "lbl_a".to_string() },
+                Action::Dialogue { speaker_name: None, text: "Route A".to_string(), audio_path: None },
+            ],
+        };
+
+        let mut player_valid = VnPlayer::new_with_settings(chapter.clone(), &settings);
+        assert!(player_valid.waiting_for_choice.is_some());
+        player_valid.choose_option("lbl_a", &settings);
+        assert!(player_valid.waiting_for_choice.is_none());
+        assert_eq!(player_valid.current_text, "Route A");
+
+        let mut player_missing = VnPlayer::new_with_settings(chapter, &settings);
+        player_missing.choose_option("missing", &settings);
+        assert!(player_missing.waiting_for_choice.is_none());
+        assert_eq!(player_missing.current_text, "Fallback");
+    }
+
+    #[test]
+    fn test_jump_to_missing_label_advances_safely() {
+        let chapter = Chapter {
+            title: "MissingJump".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Jump { target_label: "nowhere".to_string() },
+                Action::Dialogue { speaker_name: None, text: "Danach".to_string(), audio_path: None },
+            ],
+        };
+        let player = VnPlayer::new_with_settings(chapter, &Settings::default());
+        assert!(!player.is_finished);
+        assert_eq!(player.current_text, "Danach");
+    }
+
+    #[test]
+    fn test_zero_text_speed_multiplier_is_clamped_and_finite() {
+        let chapter = Chapter {
+            title: "ZeroSpeed".to_string(),
+            theme: None,
+            actions: vec![Action::Dialogue {
+                speaker_name: None,
+                text: "Hallo Welt".to_string(),
+                audio_path: None,
+            }],
+        };
+        let settings = Settings {
+            text_speed_multiplier: 0.0,
+            ..Settings::default()
+        };
+        let player = VnPlayer::new_with_settings(chapter, &settings);
+        assert!(player.text_target_duration.is_finite());
+        assert!(player.text_target_duration > 0.0);
+    }
+
+    #[test]
+    fn test_from_save_backwards_compat_without_waiting_for_choice() {
+        let legacy_json = r#"{
+            "chapter": { "title": "Alt", "theme": null, "actions": [] },
+            "current_index": 0,
+            "current_background": null,
+            "current_bg_aspect": 1.7777778,
+            "active_characters": [],
+            "current_speaker": "Alice",
+            "current_text": "Alter Spielstand",
+            "history": [],
+            "current_bgm": null
+        }"#;
+        let save: SaveState = serde_json::from_str(legacy_json).expect("legacy save parses");
+        assert!(save.waiting_for_choice.is_none());
+
+        let restored = VnPlayer::from_save(save, &Settings::default());
+        assert!(restored.waiting_for_choice.is_none());
+        assert_eq!(restored.current_text, "Alter Spielstand");
+        assert_eq!(restored.current_speaker.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn test_layout_override_and_audio_pause_resume_safe() {
+        let chapter = Chapter {
+            title: "AudioLayout".to_string(),
+            theme: None,
+            actions: vec![
+                Action::PlayMusic { audio_path: "".to_string() },
+                Action::Dialogue { speaker_name: None, text: "Test".to_string(), audio_path: None },
+            ],
+        };
+        let mut player = VnPlayer::new_with_settings(chapter, &Settings::default());
+        assert!(player.current_bgm.is_none());
+        player.set_layout_override(AspectRatio::Portrait);
+        assert_eq!(player.layout_override, Some(AspectRatio::Portrait));
+        player.pause_audio();
+        player.resume_audio();
+    }
+
+    #[test]
+    fn test_project_expression_resolution_and_default_theme() {
+        let mut expressions = BTreeMap::new();
+        expressions.insert("smile".to_string(), "assets/pictures/characters/alice_smile.png".to_string());
+
+        let project = ProjectManifest {
+            title: "Projekt".to_string(),
+            description: None,
+            start_chapter: None,
+            default_theme: Some(Theme {
+                aspect_ratio: Some(AspectRatio::Portrait),
+                ..Theme::default()
+            }),
+            characters: vec![CharacterProfile {
+                id: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                name_color: Some([255, 100, 100, 255]),
+                default_sprite: Some("assets/pictures/characters/alice_default.png".to_string()),
+                expressions,
+                voice_profile: None,
+            }],
+            chapters: vec![],
+        };
+
+        let chapter = Chapter {
+            title: "Expr".to_string(),
+            theme: None,
+            actions: vec![
+                Action::ShowCharacter {
+                    character_id: "alice".to_string(),
+                    image_path: "".to_string(),
+                    expression: Some("smile".to_string()),
+                },
+                Action::Dialogue {
+                    speaker_name: Some("Alice".to_string()),
+                    text: "Hallo!".to_string(),
+                    audio_path: None,
+                },
+            ],
+        };
+
+        let player = VnPlayer::new_with_project(chapter, &Settings::default(), Some(project));
+        assert_eq!(player.chapter_aspect(), Some(AspectRatio::Portrait));
+        assert_eq!(player.active_characters.len(), 1);
+        assert_eq!(player.active_characters[0].image_path, "assets/pictures/characters/alice_smile.png");
+        assert!(player.preload_uris.contains(&"file://assets/pictures/characters/alice_smile.png".to_string()));
+    }
+
+    #[test]
+    fn test_load_chapter_transitions_and_guards_loops() {
+        let unique = format!(
+            "vn_creator_ch_chain_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ch2_path = dir.join("ch2.json");
+        let ch2 = Chapter {
+            title: "Kapitel 2".to_string(),
+            theme: None,
+            actions: vec![Action::Dialogue {
+                speaker_name: Some("Bob".to_string()),
+                text: "Willkommen in Kapitel 2".to_string(),
+                audio_path: None,
+            }],
+        };
+        std::fs::write(&ch2_path, serde_json::to_string(&ch2).unwrap()).unwrap();
+
+        let ch1 = Chapter {
+            title: "Kapitel 1".to_string(),
+            theme: None,
+            actions: vec![
+                Action::ShowCharacter {
+                    character_id: "alice".to_string(),
+                    image_path: "a.png".to_string(),
+                    expression: None,
+                },
+                Action::LoadChapter {
+                    chapter_path: ch2_path.to_string_lossy().to_string(),
+                },
+            ],
+        };
+        let player = VnPlayer::new_with_project(ch1, &Settings::default(), None);
+        assert_eq!(player.chapter.title, "Kapitel 2");
+        assert_eq!(player.current_text, "Willkommen in Kapitel 2");
+        assert!(player.active_characters.is_empty());
+        assert!(player.error_message.is_none());
+
+        // Self-referencing chapter loop hits hop limit cleanly
+        let loop_path = dir.join("loop.json");
+        let loop_ch = Chapter {
+            title: "Loop".to_string(),
+            theme: None,
+            actions: vec![Action::LoadChapter {
+                chapter_path: loop_path.to_string_lossy().to_string(),
+            }],
+        };
+        std::fs::write(&loop_path, serde_json::to_string(&loop_ch).unwrap()).unwrap();
+        let looped = VnPlayer::new_with_project(loop_ch, &Settings::default(), None);
+        assert!(looped.is_finished);
+        assert!(looped.error_message.as_deref().is_some_and(|m| m.contains("Wechsellimit")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

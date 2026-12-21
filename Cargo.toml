@@ -5,7 +5,7 @@ edition = "2024"
 authors = ["VN Creator Team"]
 description = "A Visual Novel Studio and Player built with egui."
 license = "MIT"
-repository = "https://github.com/yourusername/VN_Creator"
+repository = "https://github.com/Procrastinator432/VN_Creator"
 keywords = ["visual-novel", "game-engine", "egui"]
 categories = ["games", "gui"]
 

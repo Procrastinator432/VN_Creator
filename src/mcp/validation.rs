@@ -1,4 +1,4 @@
-use crate::models::{Action, Chapter};
+use crate::models::{Action, Chapter, ProjectManifest};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -37,6 +37,14 @@ pub struct ValidationResult {
 }
 
 pub fn validate_chapter_data(chapter: &Chapter, base_dir: Option<&Path>) -> ValidationResult {
+    validate_chapter_data_with_project(chapter, base_dir, None)
+}
+
+pub fn validate_chapter_data_with_project(
+    chapter: &Chapter,
+    base_dir: Option<&Path>,
+    project: Option<&ProjectManifest>,
+) -> ValidationResult {
     let mut issues = Vec::new();
     let mut defined_labels: HashMap<String, usize> = HashMap::new();
     let mut jump_targets: Vec<(String, usize)> = Vec::new();
@@ -71,7 +79,7 @@ pub fn validate_chapter_data(chapter: &Chapter, base_dir: Option<&Path>) -> Vali
     if let Some(theme) = &chapter.theme
         && let Some(frame_img) = &theme.character_frame_image
             && !frame_img.trim().is_empty() {
-                check_asset_exists(frame_img, 0, "Charakter-Rahmen (Theme)", base_dir, &mut issues);
+                check_asset_exists(frame_img, None, "Charakter-Rahmen (Theme)", base_dir, &mut issues);
             }
 
     for (idx, action) in chapter.actions.iter().enumerate() {
@@ -152,7 +160,7 @@ pub fn validate_chapter_data(chapter: &Chapter, base_dir: Option<&Path>) -> Vali
                 if let Some(audio) = audio_path
                     && !audio.trim().is_empty() {
                         voice_count += 1;
-                        check_asset_exists(audio, idx, "Voice-Audio", base_dir, &mut issues);
+                        check_asset_exists(audio, Some(idx), "Voice-Audio", base_dir, &mut issues);
                     }
             }
             Action::SetBackground { image_path } => {
@@ -164,10 +172,10 @@ pub fn validate_chapter_data(chapter: &Chapter, base_dir: Option<&Path>) -> Vali
                     });
                 } else {
                     backgrounds.insert(image_path.clone());
-                    check_asset_exists(image_path, idx, "Hintergrundbild", base_dir, &mut issues);
+                    check_asset_exists(image_path, Some(idx), "Hintergrundbild", base_dir, &mut issues);
                 }
             }
-            Action::ShowCharacter { character_id, image_path } => {
+            Action::ShowCharacter { character_id, image_path, expression } => {
                 if character_id.trim().is_empty() {
                     issues.push(ValidationIssue {
                         severity: "warning".to_string(),
@@ -178,14 +186,46 @@ pub fn validate_chapter_data(chapter: &Chapter, base_dir: Option<&Path>) -> Vali
                     characters_set.insert(character_id.clone());
                     active_characters.insert(character_id.clone());
                 }
-                if image_path.trim().is_empty() {
+
+                if let Some(expr) = expression.as_deref().map(str::trim).filter(|e| !e.is_empty())
+                    && let Some(proj) = project
+                {
+                    if let Some(profile) = proj.find_character(character_id) {
+                        let has_expr = profile.expressions.keys().any(|k| k.eq_ignore_ascii_case(expr));
+                        if !has_expr {
+                            issues.push(ValidationIssue {
+                                severity: "warning".to_string(),
+                                action_index: Some(idx),
+                                message: format!(
+                                    "Aktion #{}: Ausdruck '{}' ist für Charakter '{}' im Projekt-Manifest nicht definiert.",
+                                    idx, expr, character_id
+                                ),
+                            });
+                        }
+                    } else {
+                        issues.push(ValidationIssue {
+                            severity: "warning".to_string(),
+                            action_index: Some(idx),
+                            message: format!(
+                                "Aktion #{}: Charakter '{}' ist im Projekt-Manifest nicht registriert (Ausdruck '{}' nicht prüfbar).",
+                                idx, character_id, expr
+                            ),
+                        });
+                    }
+                }
+
+                let resolved_sprite = project
+                    .map(|p| p.resolve_character_sprite(character_id, image_path, expression.as_deref()))
+                    .unwrap_or_else(|| image_path.clone());
+
+                if resolved_sprite.trim().is_empty() {
                     issues.push(ValidationIssue {
                         severity: "warning".to_string(),
                         action_index: Some(idx),
                         message: format!("Aktion #{}: ShowCharacter Bildpfad ist leer.", idx),
                     });
                 } else {
-                    check_asset_exists(image_path, idx, "Charakter-Sprite", base_dir, &mut issues);
+                    check_asset_exists(&resolved_sprite, Some(idx), "Charakter-Sprite", base_dir, &mut issues);
                 }
             }
             Action::HideCharacter { character_id } => {
@@ -209,13 +249,13 @@ pub fn validate_chapter_data(chapter: &Chapter, base_dir: Option<&Path>) -> Vali
             Action::PlayMusic { audio_path } => {
                 if audio_path.trim().is_empty() {
                     issues.push(ValidationIssue {
-                        severity: "warning".to_string(),
+                        severity: "info".to_string(),
                         action_index: Some(idx),
-                        message: format!("Aktion #{}: PlayMusic Audiopfad ist leer.", idx),
+                        message: format!("Aktion #{}: PlayMusic mit leerem Pfad stoppt die aktuelle Hintergrundmusik.", idx),
                     });
                 } else {
                     music_tracks.insert(audio_path.clone());
-                    check_asset_exists(audio_path, idx, "Musik", base_dir, &mut issues);
+                    check_asset_exists(audio_path, Some(idx), "Musik", base_dir, &mut issues);
                 }
             }
             Action::PlaySound { audio_path } => {
@@ -227,7 +267,18 @@ pub fn validate_chapter_data(chapter: &Chapter, base_dir: Option<&Path>) -> Vali
                     });
                 } else {
                     sfx_tracks.insert(audio_path.clone());
-                    check_asset_exists(audio_path, idx, "SFX", base_dir, &mut issues);
+                    check_asset_exists(audio_path, Some(idx), "SFX", base_dir, &mut issues);
+                }
+            }
+            Action::LoadChapter { chapter_path } => {
+                if chapter_path.trim().is_empty() {
+                    issues.push(ValidationIssue {
+                        severity: "warning".to_string(),
+                        action_index: Some(idx),
+                        message: format!("Aktion #{}: LoadChapter Pfad ist leer.", idx),
+                    });
+                } else {
+                    check_asset_exists(chapter_path, Some(idx), "Folgekapitel", base_dir, &mut issues);
                 }
             }
         }
@@ -281,6 +332,47 @@ pub fn validate_chapter_data(chapter: &Chapter, base_dir: Option<&Path>) -> Vali
         }
     }
 
+    // Detect infinite jump loops without Dialogue or Choice
+    let mut reported_cycle_nodes: HashSet<usize> = HashSet::new();
+    for (start_idx, action) in chapter.actions.iter().enumerate() {
+        if !matches!(action, Action::Jump { .. }) {
+            continue;
+        }
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut cursor = start_idx;
+        loop {
+            if cursor >= chapter.actions.len() {
+                break;
+            }
+            if !visited.insert(cursor) {
+                if reported_cycle_nodes.insert(cursor) {
+                    issues.push(ValidationIssue {
+                        severity: "error".to_string(),
+                        action_index: Some(cursor),
+                        message: format!(
+                            "Aktion #{}: Endlosschleife erkannt – Jump-Kette enthält einen Zyklus ohne Dialog oder Choice.",
+                            cursor
+                        ),
+                    });
+                }
+                break;
+            }
+            match &chapter.actions[cursor] {
+                Action::Dialogue { .. } | Action::Choice { .. } | Action::LoadChapter { .. } => break,
+                Action::Jump { target_label } => {
+                    if let Some(&target_idx) = defined_labels.get(target_label) {
+                        cursor = target_idx;
+                    } else {
+                        break;
+                    }
+                }
+                _ => {
+                    cursor += 1;
+                }
+            }
+        }
+    }
+
     let errors_count = issues.iter().filter(|i| i.severity == "error").count();
     let warnings_count = issues.iter().filter(|i| i.severity == "warning").count();
 
@@ -320,7 +412,7 @@ pub fn validate_chapter_data(chapter: &Chapter, base_dir: Option<&Path>) -> Vali
 
 fn check_asset_exists(
     asset_path: &str,
-    idx: usize,
+    action_index: Option<usize>,
     asset_kind: &str,
     base_dir: Option<&Path>,
     issues: &mut Vec<ValidationIssue>,
@@ -334,13 +426,20 @@ fn check_asset_exists(
         }
 
     if !exists {
-        issues.push(ValidationIssue {
-            severity: "warning".to_string(),
-            action_index: Some(idx),
-            message: format!(
+        let message = match action_index {
+            Some(idx) => format!(
                 "Aktion #{}: {} Datei '{}' wurde auf der Festplatte nicht gefunden.",
                 idx, asset_kind, asset_path
             ),
+            None => format!(
+                "{} Datei '{}' wurde auf der Festplatte nicht gefunden.",
+                asset_kind, asset_path
+            ),
+        };
+        issues.push(ValidationIssue {
+            severity: "warning".to_string(),
+            action_index,
+            message,
         });
     }
 }
@@ -397,6 +496,11 @@ mod tests {
             actions: vec![
                 Action::Label { name: "scene1".to_string() },
                 Action::Label { name: "scene1".to_string() },
+                Action::Dialogue {
+                    speaker_name: None,
+                    text: "Hallo".to_string(),
+                    audio_path: None,
+                },
                 Action::Jump { target_label: "scene1".to_string() },
             ],
         };
@@ -455,5 +559,255 @@ mod tests {
         assert!(result.valid); // Missing asset is a warning, not a hard error
         assert_eq!(result.warnings_count, 1);
         assert!(result.issues[0].message.contains("Charakter-Rahmen (Theme)"));
+    }
+
+    #[test]
+    fn test_infinite_jump_loop_detected() {
+        let chapter = Chapter {
+            title: "Infinite Loop".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Label { name: "a".to_string() },
+                Action::SetBackground { image_path: "".to_string() },
+                Action::Jump { target_label: "a".to_string() },
+            ],
+        };
+
+        let result = validate_chapter_data(&chapter, None);
+        assert!(!result.valid);
+        assert!(result.issues.iter().any(|i| i.severity == "error" && i.message.contains("Endlosschleife")));
+    }
+
+    #[test]
+    fn test_jump_loop_with_dialogue_is_valid() {
+        let chapter = Chapter {
+            title: "Valid Loop".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Label { name: "a".to_string() },
+                Action::Dialogue { speaker_name: None, text: "Noch einmal?".to_string(), audio_path: None },
+                Action::Jump { target_label: "a".to_string() },
+            ],
+        };
+
+        let result = validate_chapter_data(&chapter, None);
+        assert!(result.valid);
+        assert_eq!(result.errors_count, 0);
+    }
+
+    #[test]
+    fn test_theme_frame_image_has_none_action_index() {
+        let chapter = Chapter {
+            title: "Frame None Index".to_string(),
+            theme: Some(Theme {
+                textbox_color: None,
+                frame_color: None,
+                show_character_frames: None,
+                show_textbox_frame: None,
+                character_frame_image: Some("assets/pictures/frames/nonexistent.png".to_string()),
+                aspect_ratio: None,
+            }),
+            actions: vec![],
+        };
+
+        let result = validate_chapter_data(&chapter, None);
+        let frame_issue = result
+            .issues
+            .iter()
+            .find(|i| i.message.contains("Charakter-Rahmen (Theme)"))
+            .expect("frame issue expected");
+        assert_eq!(frame_issue.action_index, None);
+    }
+
+    #[test]
+    fn test_empty_play_music_is_info_not_warning() {
+        let chapter = Chapter {
+            title: "Stop Music".to_string(),
+            theme: None,
+            actions: vec![Action::PlayMusic { audio_path: "".to_string() }],
+        };
+
+        let result = validate_chapter_data(&chapter, None);
+        assert!(result.valid);
+        assert_eq!(result.warnings_count, 0);
+        assert!(result.issues.iter().any(|i| i.severity == "info" && i.message.contains("stoppt")));
+    }
+
+    #[test]
+    fn test_empty_title_actions_and_unused_label_warnings() {
+        let empty_chapter = Chapter {
+            title: "   ".to_string(),
+            theme: None,
+            actions: vec![],
+        };
+        let empty_res = validate_chapter_data(&empty_chapter, None);
+        assert!(empty_res.valid);
+        assert_eq!(empty_res.warnings_count, 2);
+
+        let unused = Chapter {
+            title: "Unused".to_string(),
+            theme: None,
+            actions: vec![Action::Label { name: "orphan".to_string() }],
+        };
+        let unused_res = validate_chapter_data(&unused, None);
+        assert!(unused_res.valid);
+        assert!(unused_res
+            .issues
+            .iter()
+            .any(|i| i.severity == "warning" && i.message.contains("orphan")));
+    }
+
+    #[test]
+    fn test_empty_label_name_and_empty_choice_options_errors() {
+        let chapter = Chapter {
+            title: "Errors".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Label { name: "  ".to_string() },
+                Action::Choice { question: "".to_string(), options: vec![] },
+            ],
+        };
+        let res = validate_chapter_data(&chapter, None);
+        assert!(!res.valid);
+        assert_eq!(res.errors_count, 2);
+        assert!(res
+            .issues
+            .iter()
+            .any(|i| i.severity == "warning" && i.message.contains("Choice-Frage ist leer")));
+    }
+
+    #[test]
+    fn test_empty_dialogue_and_asset_path_warnings() {
+        let chapter = Chapter {
+            title: "EmptyWarnings".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Dialogue { speaker_name: None, text: "   ".to_string(), audio_path: None },
+                Action::SetBackground { image_path: "".to_string() },
+                Action::ShowCharacter { character_id: "".to_string(), image_path: "".to_string(), expression: None },
+                Action::HideCharacter { character_id: "".to_string() },
+                Action::PlaySound { audio_path: "".to_string() },
+            ],
+        };
+        let res = validate_chapter_data(&chapter, None);
+        assert!(res.valid);
+        assert_eq!(res.warnings_count, 6);
+    }
+
+    #[test]
+    fn test_hide_character_before_show_vs_after_show() {
+        let before = Chapter {
+            title: "HideBefore".to_string(),
+            theme: None,
+            actions: vec![Action::HideCharacter { character_id: "alice".to_string() }],
+        };
+        let before_res = validate_chapter_data(&before, None);
+        assert!(before_res
+            .issues
+            .iter()
+            .any(|i| i.severity == "info" && i.message.contains("vorher nicht eingeblendet")));
+
+        let after = Chapter {
+            title: "HideAfter".to_string(),
+            theme: None,
+            actions: vec![
+                Action::ShowCharacter {
+                    character_id: "alice".to_string(),
+                    image_path: "assets/test/characters/alice_happy.png".to_string(),
+                    expression: None,
+                },
+                Action::HideCharacter { character_id: "alice".to_string() },
+            ],
+        };
+        let after_res = validate_chapter_data(&after, None);
+        assert!(!after_res
+            .issues
+            .iter()
+            .any(|i| i.severity == "info" && i.message.contains("HideCharacter")));
+    }
+
+    #[test]
+    fn test_jump_followed_by_non_label_emits_info() {
+        let chapter = Chapter {
+            title: "JumpInfo".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Jump { target_label: "end".to_string() },
+                Action::Dialogue { speaker_name: None, text: "Übersprungen".to_string(), audio_path: None },
+                Action::Label { name: "end".to_string() },
+            ],
+        };
+        let res = validate_chapter_data(&chapter, None);
+        assert!(res.valid);
+        assert!(res
+            .issues
+            .iter()
+            .any(|i| i.severity == "info" && i.message.contains("unbedingten Jump")));
+    }
+
+    #[test]
+    fn test_show_character_expression_validated_against_project() {
+        use crate::models::CharacterProfile;
+        use std::collections::BTreeMap;
+
+        let mut expressions = BTreeMap::new();
+        expressions.insert("happy".to_string(), "assets/test/characters/alice_happy.png".to_string());
+
+        let project = ProjectManifest {
+            title: "Test".to_string(),
+            characters: vec![CharacterProfile {
+                id: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                expressions,
+                ..CharacterProfile::default()
+            }],
+            ..ProjectManifest::default()
+        };
+
+        let chapter = Chapter {
+            title: "ExprVal".to_string(),
+            theme: None,
+            actions: vec![
+                Action::ShowCharacter {
+                    character_id: "alice".to_string(),
+                    image_path: "".to_string(),
+                    expression: Some("happy".to_string()),
+                },
+                Action::ShowCharacter {
+                    character_id: "alice".to_string(),
+                    image_path: "".to_string(),
+                    expression: Some("angry".to_string()),
+                },
+                Action::ShowCharacter {
+                    character_id: "unknown_char".to_string(),
+                    image_path: "".to_string(),
+                    expression: Some("happy".to_string()),
+                },
+            ],
+        };
+
+        let res = validate_chapter_data_with_project(&chapter, None, Some(&project));
+        assert!(res.valid);
+        assert!(res.issues.iter().any(|i| i.message.contains("Ausdruck 'angry'")));
+        assert!(res.issues.iter().any(|i| i.message.contains("unknown_char")));
+    }
+
+    #[test]
+    fn test_load_chapter_missing_target_warning_and_stops_jump_cycle() {
+        let chapter = Chapter {
+            title: "Chain".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Label { name: "next".to_string() },
+                Action::LoadChapter { chapter_path: "nonexistent_next_chapter.json".to_string() },
+                Action::Jump { target_label: "next".to_string() },
+            ],
+        };
+        let res = validate_chapter_data(&chapter, None);
+        assert!(res.valid);
+        assert!(res
+            .issues
+            .iter()
+            .any(|i| i.severity == "warning" && i.message.contains("Folgekapitel")));
     }
 }

@@ -7,7 +7,7 @@ pub mod mcp;
 use player::VnPlayer;
 use editor::VnEditor;
 use settings::Settings;
-use models::Chapter;
+use models::{Chapter, ProjectManifest};
 use eframe::egui;
 
 // --- HILFE SYSTEM ---
@@ -61,6 +61,7 @@ enum AppState {
 struct VisualNovelApp {
     state: AppState,
     settings: Settings,
+    project: Option<ProjectManifest>,
     show_exit_warning: bool,
     skip_exit_warning: bool,
     error_message: Option<String>,
@@ -71,6 +72,7 @@ impl VisualNovelApp {
         Self {
             state: initial_state,
             settings: Settings::load(),
+            project: ProjectManifest::load_default(),
             show_exit_warning: false,
             skip_exit_warning: false,
             error_message: None,
@@ -95,11 +97,11 @@ impl eframe::App for VisualNovelApp {
                 ui.horizontal(|ui| {
                     if ui.button("⬅ Zurück zum Hauptmenü").clicked() {
 
-                        // Wenn wir im Editor sind UND die Warnung nicht blockiert ist: Popup zeigen!
-                        if matches!(self.state, AppState::Editing(_)) && !self.skip_exit_warning {
+                        // Wenn wir im Editor sind mit ungespeicherten Änderungen UND die Warnung nicht blockiert ist: Popup zeigen!
+                        if matches!(&self.state, AppState::Editing(ed) if ed.is_dirty()) && !self.skip_exit_warning {
                             self.show_exit_warning = true;
                         } else {
-                            // Wenn wir im Spiel sind oder die Warnung übersprungen wird: Direkt zurück!
+                            // Wenn wir im Spiel sind, nichts geändert wurde oder die Warnung übersprungen wird: Direkt zurück!
                             go_back = true;
                         }
                     }
@@ -108,8 +110,12 @@ impl eframe::App for VisualNovelApp {
                         let is_vert = ui.ctx().content_rect().height() > ui.ctx().content_rect().width();
                         let toggle_txt = if is_vert { "🖥 16:9 Querformat" } else { "📱 9:16 Hochformat" };
                         if ui.button(toggle_txt).clicked() {
+                            let next_aspect = if is_vert { models::AspectRatio::Landscape } else { models::AspectRatio::Portrait };
                             let sz = if is_vert { egui::vec2(1200.0, 800.0) } else { egui::vec2(450.0, 800.0) };
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
+                            if let AppState::Playing(player) = &mut self.state {
+                                player.set_layout_override(next_aspect);
+                            }
                         }
                     });
                 });
@@ -203,12 +209,42 @@ impl eframe::App for VisualNovelApp {
                             ui.label(egui::RichText::new("Erschaffe und erlebe interaktive Geschichten").size(24.0).italics().color(egui::Color32::GRAY));
                             ui.add_space(60.0);
 
+                            if let Some(proj) = &self.project
+                                && let Some(start_ch) = proj.start_chapter.as_deref().filter(|s| !s.trim().is_empty())
+                            {
+                                let label = format!("📚 Projekt starten: {}", proj.title);
+                                if ui.add_sized([300.0, 60.0], egui::Button::new(egui::RichText::new(label).size(20.0))).clicked() {
+                                    match std::fs::read_to_string(start_ch) {
+                                        Ok(json_string) => match serde_json::from_str::<Chapter>(&json_string) {
+                                            Ok(chapter) => {
+                                                self.state = AppState::Playing(Box::new(VnPlayer::new_with_project(
+                                                    chapter,
+                                                    &self.settings,
+                                                    self.project.clone(),
+                                                )));
+                                            }
+                                            Err(err) => {
+                                                self.error_message = Some(format!("Fehler beim Parsen der Datei '{}':\n\n{}", start_ch, err));
+                                            }
+                                        },
+                                        Err(err) => {
+                                            self.error_message = Some(format!("Konnte Datei '{}' nicht öffnen:\n\n{}", start_ch, err));
+                                        }
+                                    }
+                                }
+                                ui.add_space(20.0);
+                            }
+
                             if (ui.add_sized([300.0, 60.0], egui::Button::new(egui::RichText::new("▶ Spiel laden & starten").size(20.0))).clicked() || start_pressed)
                                 && let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
                                     match std::fs::read_to_string(&path) {
                                         Ok(json_string) => match serde_json::from_str::<Chapter>(&json_string) {
                                             Ok(chapter) => {
-                                                self.state = AppState::Playing(Box::new(VnPlayer::new(chapter)));
+                                                self.state = AppState::Playing(Box::new(VnPlayer::new_with_project(
+                                                    chapter,
+                                                    &self.settings,
+                                                    self.project.clone(),
+                                                )));
                                             }
                                             Err(err) => {
                                                 self.error_message = Some(format!("Fehler beim Parsen der Datei '{}':\n\n{}", path.display(), err));
@@ -244,7 +280,7 @@ impl eframe::App for VisualNovelApp {
 
                 // 2. DAS SPIEL (VnPlayer)
                 AppState::Playing(player) => {
-                    player.ui(ui);
+                    player.ui(ui, &mut self.settings);
                 }
 
                 // 3. DER EDITOR (VnEditor)
@@ -255,7 +291,9 @@ impl eframe::App for VisualNovelApp {
                 AppState::SettingsMenu => {
                     let mut return_to_main = false;
                     
-                    if self.settings.keybindings.global_back.is_pressed(ui) { return_to_main = true; }
+                    if self.settings.keybindings.global_back.is_pressed(ui) && self.settings.waiting_for_key.is_none() {
+                        return_to_main = true;
+                    }
                     
                     egui::Window::new("Einstellungen")
                         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -489,4 +527,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_parse_cli_state_default_main_menu() {
+        assert!(matches!(parse_cli_state(&[]), AppState::MainMenu));
+        assert!(matches!(parse_cli_state(&args(&["VN_Creator"])), AppState::MainMenu));
+    }
+
+    #[test]
+    fn test_parse_cli_state_player_flag_and_positional_json() {
+        assert!(matches!(
+            parse_cli_state(&args(&["VN_Creator", "--player", "test_chapter.json"])),
+            AppState::Playing(_)
+        ));
+        assert!(matches!(
+            parse_cli_state(&args(&["VN_Creator", "test_chapter.json"])),
+            AppState::Playing(_)
+        ));
+    }
+
+    #[test]
+    fn test_parse_cli_state_editor_empty_and_with_chapter() {
+        match parse_cli_state(&args(&["VN_Creator", "--editor"])) {
+            AppState::Editing(ed) => {
+                assert!(ed.chapter.title.is_empty());
+                assert!(!ed.is_dirty());
+            }
+            _ => panic!("Expected empty AppState::Editing"),
+        }
+
+        match parse_cli_state(&args(&["VN_Creator", "--editor", "--portrait"])) {
+            AppState::Editing(ed) => {
+                assert!(ed.chapter.title.is_empty());
+            }
+            _ => panic!("Expected empty AppState::Editing when followed by flag"),
+        }
+
+        match parse_cli_state(&args(&["VN_Creator", "--editor", "test_chapter.json"])) {
+            AppState::Editing(ed) => {
+                assert_eq!(ed.chapter.title, "Kapitel 1: Das Treffen");
+                assert!(!ed.is_dirty());
+            }
+            _ => panic!("Expected loaded AppState::Editing"),
+        }
+    }
+
+    #[test]
+    fn test_parse_cli_state_invalid_file_falls_back_to_main_menu() {
+        assert!(matches!(
+            parse_cli_state(&args(&["VN_Creator", "--player", "nonexistent_12345.json"])),
+            AppState::MainMenu
+        ));
+        assert!(matches!(
+            parse_cli_state(&args(&["VN_Creator", "--editor", "nonexistent_12345.json"])),
+            AppState::MainMenu
+        ));
+    }
+
+    #[test]
+    fn test_help_state_has_chapters() {
+        let help = HelpState::new();
+        assert_eq!(help.chapters.len(), 4);
+        for ch in &help.chapters {
+            assert!(!ch.title.is_empty());
+            assert!(!ch.content.is_empty());
+        }
+    }
 }

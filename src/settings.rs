@@ -22,7 +22,7 @@ impl KeyShortcut {
         if let Some(k) = self.key {
             ui.ctx().input(|i| {
                 i.key_pressed(k) &&
-                i.modifiers.ctrl == self.ctrl &&
+                (i.modifiers.ctrl || i.modifiers.command) == self.ctrl &&
                 i.modifiers.shift == self.shift &&
                 i.modifiers.alt == self.alt
             })
@@ -62,6 +62,7 @@ impl KeyShortcut {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct Keybindings {
     pub global_menu: KeyShortcut,
     pub global_back: KeyShortcut,
@@ -117,7 +118,7 @@ impl Default for Keybindings {
             editor_add_label: KeyShortcut::default(),
             editor_add_jump: KeyShortcut::default(),
             editor_add_choice: KeyShortcut::default(),
-            editor_save: KeyShortcut::new(egui::Key::S), // Beispiel-Shortcut
+            editor_save: KeyShortcut::with_modifiers(egui::Key::S, true, false, false), // Strg + S
             
             editor_select_up: KeyShortcut::new(egui::Key::ArrowUp),
             editor_select_down: KeyShortcut::new(egui::Key::ArrowDown),
@@ -129,6 +130,7 @@ impl Default for Keybindings {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct Settings {
     pub volume_master: f32,
     pub volume_bgm: f32,
@@ -159,7 +161,11 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        if let Ok(data) = std::fs::read_to_string("settings.json") {
+        Self::load_from(std::path::Path::new("settings.json"))
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Self {
+        if let Ok(data) = std::fs::read_to_string(path) {
             serde_json::from_str(&data).unwrap_or_default()
         } else {
             Self::default()
@@ -167,8 +173,12 @@ impl Settings {
     }
     
     pub fn save(&self) {
+        self.save_to(std::path::Path::new("settings.json"));
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) {
         if let Ok(data) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write("settings.json", data);
+            let _ = std::fs::write(path, data);
         }
     }
     
@@ -282,7 +292,7 @@ impl Settings {
         });
     }
 
-    fn assign_key(&mut self, target_id: &str, shortcut: KeyShortcut) {
+    fn assign_key_in_memory(&mut self, target_id: &str, shortcut: KeyShortcut) {
         match target_id {
             "global_menu" => self.keybindings.global_menu = shortcut,
             "global_back" => self.keybindings.global_back = shortcut,
@@ -314,6 +324,10 @@ impl Settings {
             "editor_delete_action" => self.keybindings.editor_delete_action = shortcut,
             _ => {}
         }
+    }
+
+    fn assign_key(&mut self, target_id: &str, shortcut: KeyShortcut) {
+        self.assign_key_in_memory(target_id, shortcut);
         self.save();
     }
 }
@@ -347,5 +361,138 @@ mod tests {
 
         let empty = KeyShortcut::default();
         assert_eq!(empty.display_name(), "Nicht belegt");
+    }
+
+    #[test]
+    fn test_keybindings_partial_deserialization_uses_defaults() {
+        let json = r#"{
+            "volume_master": 0.5,
+            "keybindings": {
+                "player_log": { "key": "H", "ctrl": false, "shift": false, "alt": false }
+            }
+        }"#;
+        let settings: Settings = serde_json::from_str(json).expect("Deserialization should succeed");
+        assert_eq!(settings.volume_master, 0.5);
+        assert_eq!(settings.volume_bgm, 1.0);
+        assert_eq!(settings.keybindings.player_log.key, Some(egui::Key::H));
+        assert_eq!(settings.keybindings.global_menu.key, Some(egui::Key::Escape));
+        assert_eq!(settings.keybindings.editor_save.key, Some(egui::Key::S));
+        assert!(settings.keybindings.editor_save.ctrl);
+    }
+
+    #[test]
+    fn test_editor_save_default_requires_ctrl() {
+        let binds = Keybindings::default();
+        assert_eq!(binds.editor_save.key, Some(egui::Key::S));
+        assert!(binds.editor_save.ctrl);
+        assert!(!binds.editor_save.shift);
+        assert!(!binds.editor_save.alt);
+    }
+
+    #[test]
+    fn test_settings_save_to_and_load_from_roundtrip() {
+        let unique = format!(
+            "vn_creator_settings_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+
+        // Missing file falls back to defaults
+        let missing = Settings::load_from(&file);
+        assert_eq!(missing.volume_master, 1.0);
+
+        // Save and reload roundtrip
+        let mut settings = Settings {
+            volume_master: 0.42,
+            volume_bgm: 0.25,
+            text_speed_multiplier: 1.75,
+            ..Settings::default()
+        };
+        settings.assign_key_in_memory("player_log", KeyShortcut::with_modifiers(egui::Key::H, true, false, false));
+        settings.save_to(&file);
+
+        let loaded = Settings::load_from(&file);
+        assert!((loaded.volume_master - 0.42).abs() < 1e-6);
+        assert!((loaded.volume_bgm - 0.25).abs() < 1e-6);
+        assert!((loaded.text_speed_multiplier - 1.75).abs() < 1e-6);
+        assert_eq!(loaded.keybindings.player_log.key, Some(egui::Key::H));
+        assert!(loaded.keybindings.player_log.ctrl);
+
+        // Corrupt JSON falls back to defaults
+        std::fs::write(&file, "{ not valid json").unwrap();
+        let corrupt = Settings::load_from(&file);
+        assert_eq!(corrupt.volume_master, 1.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_assign_key_in_memory_updates_all_categories() {
+        let mut s = Settings::default();
+        let sc = |k| KeyShortcut::new(k);
+
+        let targets = [
+            "global_menu", "global_back",
+            "player_advance", "player_skip", "player_log",
+            "main_start", "main_editor", "main_settings", "main_help",
+            "editor_add_bg", "editor_add_char", "editor_add_hide_char",
+            "editor_add_dialogue", "editor_add_music", "editor_add_sfx",
+            "editor_add_label", "editor_add_jump", "editor_add_choice",
+            "editor_save", "editor_select_up", "editor_select_down",
+            "editor_move_up", "editor_move_down", "editor_delete_action",
+        ];
+
+        for target in targets {
+            s.assign_key_in_memory(target, sc(egui::Key::F1));
+        }
+        assert_eq!(s.keybindings.global_menu.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.global_back.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.player_advance.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.player_skip.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.player_log.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.main_start.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.main_editor.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.main_settings.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.main_help.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_add_bg.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_add_char.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_add_hide_char.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_add_dialogue.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_add_music.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_add_sfx.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_add_label.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_add_jump.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_add_choice.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_save.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_select_up.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_select_down.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_move_up.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_move_down.key, Some(egui::Key::F1));
+        assert_eq!(s.keybindings.editor_delete_action.key, Some(egui::Key::F1));
+
+        // Unknown target_id is a no-op
+        s.assign_key_in_memory("does_not_exist", sc(egui::Key::F2));
+        assert_eq!(s.keybindings.global_menu.key, Some(egui::Key::F1));
+    }
+
+    #[test]
+    fn test_key_shortcut_display_name_special_keys() {
+        assert_eq!(KeyShortcut::new(egui::Key::Escape).display_name(), "Esc");
+        assert_eq!(KeyShortcut::new(egui::Key::Enter).display_name(), "Enter");
+        assert_eq!(KeyShortcut::new(egui::Key::Delete).display_name(), "Entf");
+        assert_eq!(KeyShortcut::new(egui::Key::ArrowRight).display_name(), "Pfeil Rechts");
+        assert_eq!(KeyShortcut::new(egui::Key::ArrowLeft).display_name(), "Pfeil Links");
+        assert_eq!(KeyShortcut::new(egui::Key::ArrowUp).display_name(), "Pfeil Hoch");
+        assert_eq!(KeyShortcut::new(egui::Key::ArrowDown).display_name(), "Pfeil Runter");
+        assert_eq!(
+            KeyShortcut::with_modifiers(egui::Key::A, true, true, true).display_name(),
+            "Strg + Shift + Alt + A"
+        );
     }
 }

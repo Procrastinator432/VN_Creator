@@ -8,8 +8,8 @@ Zusätzlich verfügt VN Creator über einen integrierten **Model Context Protoco
 
 ## Features
 
-- **Editor:** Erstelle Kapitel, Dialoge, Charaktere und Entscheidungen direkt in der App.
-- **Player:** Spiele deine erstellten Kapitel ab, inkl. Text-Animationen, Audio (Musik, Voice, SFX) und Branching (Choices).
+- **Editor:** Erstelle Kapitel, Dialoge, Charaktere (inkl. optionaler Rahmen-Bilder via `character_frame_image`) und Entscheidungen direkt in der App.
+- **Player:** Spiele deine erstellten Kapitel ab, inkl. Text-Animationen, Audio (Musik, Voice, SFX), Branching (Choices) sowie 16:9-Querformat und 9:16-Portrait/Hochformat.
 - **Settings:** Anpassbare Tastenkürzel und globale Lautstärke.
 - **Hilfe:** Integriertes Hilfesystem.
 - **MCP Server (KI-Integration):** Standardisierter MCP-Server (JSON-RPC über stdio) zur vollständigen Steuerung des Studios durch KI-Agenten.
@@ -36,6 +36,11 @@ cargo run -- test_chapter.json
 # Editor direkt starten (optional mit vorausgewähltem Kapitel)
 cargo run -- --editor test_chapter.json
 cargo run -- --editor
+
+# Player direkt im 9:16 Hochformat (Portrait) starten
+cargo run -- --player test_chapter.json --portrait
+# oder kurz:
+cargo run -- --player test_chapter.json -v
 
 # MCP Server starten (stdio)
 cargo run -- --mcp
@@ -78,7 +83,7 @@ Oder direkt mit dem kompilierten Binary:
 }
 ```
 
-### Verfügbare MCP Tools
+### Verfügbare MCP Tools (19 Tools)
 
 | Tool | Beschreibung | Parameter |
 |---|---|---|
@@ -86,18 +91,33 @@ Oder direkt mit dem kompilierten Binary:
 | `read_chapter` | Liest ein Kapitel ein und liefert die JSON-Struktur sowie eine lesbare Szenenübersicht (Outline). | `path` *(erforderlich)*, `outline_only` *(optional)* |
 | `create_chapter` | Erstellt ein neues Kapitel mit Titel, Theme und initialen Aktionen. | `path`, `title`, `theme`, `actions`, `overwrite` |
 | `save_chapter` | Speichert oder überschreibt ein komplettes Chapter-Objekt als formatierte JSON. | `path`, `chapter`, `overwrite` |
-| `add_actions` | Fügt Aktionen (Dialoge, Choices, Labels, Sprünge, Musik) am Ende oder an einer Position ein. | `path`, `actions`, `insert_at` |
-| `validate_chapter` | Prüft Kapitel auf ungültige Sprungziele (`Jump`/`Choice`), doppelte/unbenutzte Labels, fehlende Assets und liefert Metriken. | `path` oder `chapter` |
-| `list_assets` | Listet alle Medien in `assets/` auf (Hintergründe, Charakter-Sprites, Musik, SFX, Stimmen). | `category` *(all, backgrounds, characters, music, voices, sfx)* |
+| `add_actions` | Fügt Aktionen (Dialoge, Choices, Labels, Sprünge, Musik, `LoadChapter`) am Ende oder an einer Position ein. | `path`, `actions`, `insert_at` |
+| `update_action` | Aktualisiert eine einzelne Aktion an einem 0-basierten Index inkl. Validierungs-Zusammenfassung. | `path`, `index`, `action` |
+| `delete_actions` | Löscht eine oder mehrere Aktionen ab `start_index`. | `path`, `start_index`, `count` *(optional)* |
+| `replace_actions` | Ersetzt atomar einen Bereich von Aktionen durch eine neue Aktionsliste. | `path`, `start_index`, `delete_count`, `actions` |
+| `get_story_graph` | Analysiert Labels, Choices, Jumps, Folgekapitel, unerreichbare Aktionen und Enden per BFS. | `path` *(erforderlich)* |
+| `validate_chapter` | Prüft Kapitel (inkl. `project.json`-Ausdrücken) auf ungültige Sprungziele, Zyklen, Labels, Assets und liefert Metriken. | `path` oder `chapter` |
+| `get_project` | Liest das Projekt-Manifest (`project.json`) inkl. Charakter-Registry & Ausdrücken. | `path` *(optional)* |
+| `save_project` | Speichert oder aktualisiert das Projekt-Manifest (`project.json`). | `path` *(optional)*, `project` |
+| `upsert_character` | Legt ein Charakterprofil (Ausdrücke, Name-Farbe, `voice_profile`) an oder aktualisiert es nach `id`. | `project_path` *(optional)*, `character` |
+| `list_assets` | Listet alle Medien in `assets/` auf (Hintergründe, Charakter-Sprites, Rahmen-Bilder, Musik, SFX, Stimmen). | `category` *(all, backgrounds, characters, frames, music, voices, sfx)* |
+| `import_asset` | Kopiert eine Bild- oder Audiodatei innerhalb des Workspaces in den passenden `assets/`-Ordner (inkl. Dateiendungs-Prüfung). | `source_path`, `category`, `target_name` *(optional)*, `overwrite` *(optional)* |
+| `bind_voice_lines` | Ordnet mehreren `Dialogue`-Aktionen gesammelt Voice-Audio-Dateien zu (oder entfernt sie mit `null`). | `path`, `bindings` |
 | `launch_player` | Startet den VN-Player in einem neuen Fenster mit dem angegebenen Kapitel zur sofortigen Vorschau. | `path` *(erforderlich)* |
 | `launch_editor` | Startet den VN-Editor in einem neuen Fenster (optional mit Kapitel). | `path` *(optional)* |
 | `get_settings` | Liefert die aktuellen Einstellungen der App (Lautstärken, Shortcuts). | *(keine)* |
 
+### Projekt-Manifest (`project.json`), Charakter-Ausdrücke & `LoadChapter`
+- Im optionalen `project.json` lassen sich `title`, `start_chapter`, `default_theme`, `chapters` und `characters` (mit `id`, `display_name`, `name_color`, `default_sprite`, `expressions`, `voice_profile`) zentral pflegen.
+- `ShowCharacter` unterstützt neben `image_path` das optionale Feld `expression`, das über `project.json` automatisch auf den passenden Sprite aufgelöst wird.
+- `LoadChapter { chapter_path }` ermöglicht mehrteilige Geschichten mit nahtlosem Kapitelwechsel (inkl. Schleifen-Schutz im Player).
+
 ### MCP Resources & Prompts
-- **Resources:** `vn://chapter/<dateiname>` – Ermöglicht MCP-Clients das direkte Einsehen gespeicherter Kapitel als Ressource.
+- **Resources:** `vn://chapter/<dateiname>` sowie `vn://project/project.json` – Ermöglicht MCP-Clients das direkte Einsehen gespeicherter Kapitel und des Projekt-Manifests.
 - **Prompts:** 
-  - `create_vn_scene`: Strukturierter Prompt zur Generierung vollständiger Visual Novel Szenen.
-  - `review_and_fix_chapter`: Prompt zur automatisierten Analyse und Korrektur von Kapiteln.
+  - `create_vn_scene`: Strukturierter Prompt zur Generierung vollständiger Visual Novel Szenen inkl. Charakter-Ausdrücken & Voice-Binding.
+  - `review_and_fix_chapter`: Prompt zur Analyse (Validator + Story-Graph) und gezielten Korrektur mit feingranularen Edit-Tools.
+  - `produce_voiced_chapter`: End-to-End-Produktionsleitfaden für ein vertontes Kapitel.
 
 ---
 
@@ -107,7 +127,7 @@ Oder direkt mit dem kompilierten Binary:
 - `src/player.rs`: GUI-Player mit Text-Animationen, Audio und Verzweigungen.
 - `src/editor.rs`: Visueller Kapitel-Editor mit Datei- und Audio-Browser.
 - `src/mcp/`: Integrierter Model Context Protocol Server (`mod.rs`, `protocol.rs`, `tools.rs`, `validation.rs`).
-- `assets/`: Medienordner für Bilder (`backgrounds`, `characters`) und Audio (`music`, `voices`, `sfx`).
+- `assets/`: Medienordner für Bilder (`pictures/backgrounds`, `pictures/characters`, `pictures/frames`) und Audio (`audio/music`, `audio/voices`, `audio/sfx`).
 
 ---
 

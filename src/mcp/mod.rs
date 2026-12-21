@@ -9,7 +9,104 @@ use protocol::{
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str()
+            && let Some(stripped) = s.strip_prefix(r"\\?\")
+            && !stripped.starts_with(r"UNC\")
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn normalize_lexical(path: &Path) -> Result<PathBuf, String> {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(format!(
+                        "Ungültiger Pfad (überschreitet Verzeichnisgrenze): '{}'",
+                        path.display()
+                    ));
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    Ok(normalized)
+}
+
+pub fn resolve_workspace_path(raw_path: &str) -> Result<PathBuf, String> {
+    if raw_path.trim().is_empty() {
+        return Err("Pfad darf nicht leer sein.".to_string());
+    }
+
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("Konnte Arbeitsverzeichnis nicht ermitteln: {}", e))?;
+    let root = fs::canonicalize(&cwd)
+        .map_err(|e| format!("Konnte Arbeitsverzeichnis nicht auflösen: {}", e))?;
+
+    let raw = Path::new(raw_path);
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        cwd.join(raw)
+    };
+    let normalized = normalize_lexical(&joined)?;
+
+    let mut ancestor = normalized.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !ancestor.exists() {
+        if let Some(name) = ancestor.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            return Err(format!(
+                "Zugriff verweigert: Pfad '{}' liegt außerhalb des Projektverzeichnisses.",
+                raw_path
+            ));
+        }
+        ancestor = match ancestor.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => {
+                return Err(format!(
+                    "Zugriff verweigert: Pfad '{}' liegt außerhalb des Projektverzeichnisses.",
+                    raw_path
+                ));
+            }
+        };
+    }
+
+    let mut resolved = fs::canonicalize(ancestor)
+        .map_err(|e| format!("Pfad '{}' konnte nicht aufgelöst werden: {}", raw_path, e))?;
+    if !resolved.starts_with(&root) {
+        return Err(format!(
+            "Zugriff verweigert: Pfad '{}' liegt außerhalb des Projektverzeichnisses.",
+            raw_path
+        ));
+    }
+
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+
+    if !resolved.starts_with(&root) {
+        return Err(format!(
+            "Zugriff verweigert: Pfad '{}' liegt außerhalb des Projektverzeichnisses.",
+            raw_path
+        ));
+    }
+
+    Ok(strip_verbatim_prefix(resolved))
+}
 
 pub fn run_mcp_server() -> io::Result<()> {
     eprintln!("[MCP] VN_Creator MCP-Server gestartet (stdio). Warten auf Anfragen...");
@@ -185,40 +282,69 @@ fn handle_request(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
 fn list_chapter_resources() -> Vec<ResourceDefinition> {
     let mut resources = Vec::new();
     let current_dir = Path::new(".");
-
-    if let Ok(entries) = fs::read_dir(current_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if file_name != "settings.json" {
-                    resources.push(ResourceDefinition {
-                        uri: format!("vn://chapter/{}", file_name),
-                        name: file_name.to_string(),
-                        description: Some(format!("Visual Novel Kapitel '{}'", file_name)),
-                        mime_type: Some("application/json".to_string()),
-                    });
-                }
-            }
-        }
+    let project_path = current_dir.join("project.json");
+    if project_path.exists() {
+        resources.push(ResourceDefinition {
+            uri: "vn://project/project.json".to_string(),
+            name: "project.json".to_string(),
+            description: Some("Visual Novel Projekt-Manifest (Charaktere, Ausdrücke, Kapitel)".to_string()),
+            mime_type: Some("application/json".to_string()),
+        });
     }
-
+    scan_chapter_resources(current_dir, current_dir, &mut resources);
+    resources.sort_by(|a, b| a.uri.cmp(&b.uri));
     resources
 }
 
+fn scan_chapter_resources(base: &Path, dir: &Path, resources: &mut Vec<ResourceDefinition>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.starts_with('.') || name == "target" || name == "assets" {
+                    continue;
+                }
+                scan_chapter_resources(base, &path, resources);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if file_name == "settings.json" || file_name == "project.json" {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                resources.push(ResourceDefinition {
+                    uri: format!("vn://chapter/{}", rel),
+                    name: rel.clone(),
+                    description: Some(format!("Visual Novel Kapitel '{}'", rel)),
+                    mime_type: Some("application/json".to_string()),
+                });
+            }
+        }
+    }
+}
+
 fn read_chapter_resource(uri: &str) -> Result<ResourceContent, String> {
-    let prefix = "vn://chapter/";
-    if !uri.starts_with(prefix) {
-        return Err(format!("Ungültiges URI-Schema. Erwartet 'vn://chapter/<dateiname>', erhalten: '{}'", uri));
-    }
+    let file_name = if let Some(rest) = uri.strip_prefix("vn://chapter/") {
+        rest
+    } else if let Some(rest) = uri.strip_prefix("vn://project/") {
+        rest
+    } else {
+        return Err(format!(
+            "Ungültiges URI-Schema. Erwartet 'vn://chapter/<pfad>' oder 'vn://project/<pfad>', erhalten: '{}'",
+            uri
+        ));
+    };
 
-    let file_name = &uri[prefix.len()..];
-    let path = Path::new(file_name);
+    let path = resolve_workspace_path(file_name)?;
     if !path.exists() {
-        return Err(format!("Kapiteldatei '{}' nicht gefunden.", file_name));
+        return Err(format!("Ressourcendatei '{}' nicht gefunden.", file_name));
     }
 
-    match fs::read_to_string(path) {
+    match fs::read_to_string(&path) {
         Ok(text) => Ok(ResourceContent {
             uri: uri.to_string(),
             mime_type: Some("application/json".to_string()),
@@ -257,6 +383,27 @@ fn get_prompt_definitions() -> Vec<PromptDefinition> {
                 },
             ]),
         },
+        PromptDefinition {
+            name: "produce_voiced_chapter".to_string(),
+            description: Some("End-to-End-Produktionsleitfaden für ein vertontes Kapitel inkl. Projekt-Manifest, Charakter-Ausdrücken, Story-Graph-Prüfung, Asset-Import und Voice-Binding.".to_string()),
+            arguments: Some(vec![
+                PromptArgument {
+                    name: "title".to_string(),
+                    description: Some("Titel des Kapitels".to_string()),
+                    required: true,
+                },
+                PromptArgument {
+                    name: "chapter_path".to_string(),
+                    description: Some("Zieldateipfad (z.B. 'kapitel_1.json')".to_string()),
+                    required: true,
+                },
+                PromptArgument {
+                    name: "premise".to_string(),
+                    description: Some("Kurze Beschreibung der Handlung".to_string()),
+                    required: false,
+                },
+            ]),
+        },
     ]
 }
 
@@ -273,7 +420,7 @@ fn get_prompt_messages(name: &str, args: &Value) -> Option<Value> {
                         "content": {
                             "type": "text",
                             "text": format!(
-                                "Erstelle eine Visual Novel Szene für VN_Creator mit folgender Idee:\n\nIdee: {}\nCharaktere: {}\n\nBeachte:\n1. Verwende 'list_assets', um vorhandene Hintergründe und Sprites zu nutzen.\n2. Strukturiere die Szene mit SetBackground, ShowCharacter, Dialogue, und ggf. Choice.\n3. Stelle sicher, dass Sprungziele (Jumps) und Choices auf existierende Labels verweisen.\n4. Validiere das Ergebnis mit 'validate_chapter'.",
+                                "Erstelle eine Visual Novel Szene für VN_Creator mit folgender Idee:\n\nIdee: {}\nCharaktere: {}\n\nBeachte:\n1. Rufe 'get_project' und 'list_assets' auf, um registrierte Charaktere/Ausdrücke und Medien zu kennen.\n2. Lege fehlende Charaktere (inkl. 'expressions') bei Bedarf mit 'upsert_character' an.\n3. Strukturiere die Szene mit SetBackground, ShowCharacter (gerne mit 'expression'), Dialogue, Choice und ggf. LoadChapter.\n4. Prüfe Verzweigungen mit 'get_story_graph' und validiere mit 'validate_chapter'.\n5. Verknüpfe erzeugte Sprachaufnahmen gesammelt per 'bind_voice_lines'.",
                                 idea, chars
                             )
                         }
@@ -291,8 +438,28 @@ fn get_prompt_messages(name: &str, args: &Value) -> Option<Value> {
                         "content": {
                             "type": "text",
                             "text": format!(
-                                "Bitte überprüfe das Kapitel '{}':\n1. Rufe 'validate_chapter' für '{}' auf.\n2. Analysiere Fehler bei Sprüngen/Choices oder unbenutzten Labels.\n3. Korrigiere die Fehler und speichere das Kapitel mit 'save_chapter'.",
+                                "Bitte überprüfe das Kapitel '{}':\n1. Rufe 'validate_chapter' und 'get_story_graph' für '{}' auf.\n2. Analysiere Fehler bei Sprüngen/Choices, unbenutzten Labels oder unerreichbaren Aktionen.\n3. Korrigiere gezielt mit 'update_action', 'replace_actions' oder 'delete_actions' (statt das ganze Kapitel neu zu schreiben).",
                                 path, path
+                            )
+                        }
+                    }
+                ]
+            }))
+        }
+        "produce_voiced_chapter" => {
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("Neues Kapitel");
+            let path = args.get("chapter_path").and_then(|v| v.as_str()).unwrap_or("kapitel_1.json");
+            let premise = args.get("premise").and_then(|v| v.as_str()).unwrap_or("Eine atmosphärische Geschichte.");
+            Some(json!({
+                "description": "Vollständiges vertontes Kapitel produzieren",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": format!(
+                                "Produziere ein vollständig vertontes Kapitel '{}' (Datei: '{}').\nPrämisse: {}\n\nWorkflow:\n1. 'get_project' prüfen und Charaktere inkl. 'expressions' & 'voice_profile' via 'upsert_character' pflegen.\n2. Bestehende Medien mit 'list_assets' abrufen; neue Dateien über 'import_asset' sauber nach assets/ kopieren.\n3. Kapitel per 'create_chapter' anlegen und Szenen schrittweise mit 'add_actions' / 'update_action' ausbauen.\n4. Verzweigungen mit 'get_story_graph' und Fehler/Assets mit 'validate_chapter' prüfen.\n5. Alle Voicelines gesammelt via 'bind_voice_lines' verknüpfen und das Ergebnis mit 'launch_player' testen.",
+                                title, path, premise
                             )
                         }
                     }
@@ -341,19 +508,32 @@ mod tests {
         let resp = handle_request(&req).expect("Expected response");
         let res = resp.result.expect("Expected result");
         let tools = res["tools"].as_array().expect("Tools must be an array");
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 19);
 
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        assert!(names.contains(&"list_chapters"));
-        assert!(names.contains(&"read_chapter"));
-        assert!(names.contains(&"create_chapter"));
-        assert!(names.contains(&"save_chapter"));
-        assert!(names.contains(&"add_actions"));
-        assert!(names.contains(&"validate_chapter"));
-        assert!(names.contains(&"list_assets"));
-        assert!(names.contains(&"launch_player"));
-        assert!(names.contains(&"launch_editor"));
-        assert!(names.contains(&"get_settings"));
+        for expected in [
+            "list_chapters",
+            "read_chapter",
+            "create_chapter",
+            "save_chapter",
+            "add_actions",
+            "validate_chapter",
+            "list_assets",
+            "launch_player",
+            "launch_editor",
+            "get_settings",
+            "update_action",
+            "delete_actions",
+            "replace_actions",
+            "get_story_graph",
+            "get_project",
+            "save_project",
+            "upsert_character",
+            "import_asset",
+            "bind_voice_lines",
+        ] {
+            assert!(names.contains(&expected), "missing tool {}", expected);
+        }
     }
 
     #[test]
@@ -415,6 +595,173 @@ mod tests {
         let resp = handle_request(&req).expect("Expected response");
         let res = resp.result.expect("Expected result");
         let prompts = res["prompts"].as_array().expect("Prompts must be an array");
-        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts.len(), 3);
+    }
+
+    #[test]
+    fn test_resolve_workspace_path_blocks_escape() {
+        assert!(resolve_workspace_path("test_chapter.json").is_ok());
+        assert!(resolve_workspace_path("../outside_file.json").is_err());
+        assert!(resolve_workspace_path("../../secret.json").is_err());
+
+        let outside_abs = std::env::temp_dir().join("outside_vn_creator.json");
+        assert!(resolve_workspace_path(outside_abs.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn test_path_traversal_rejected_in_resource() {
+        let res = read_chapter_resource("vn://chapter/../Cargo.toml");
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("außerhalb des Projektverzeichnisses"));
+
+        let proj_res = read_chapter_resource("vn://project/../Cargo.toml");
+        assert!(proj_res.is_err());
+        assert!(proj_res.unwrap_err().contains("außerhalb des Projektverzeichnisses"));
+    }
+
+    #[test]
+    fn test_mcp_ping_and_notifications() {
+        let ping_req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(10)),
+            method: "ping".to_string(),
+            params: None,
+        };
+        let ping_resp = handle_request(&ping_req).expect("ping response");
+        assert!(ping_resp.error.is_none());
+        assert_eq!(ping_resp.result, Some(json!({})));
+
+        for method in ["notifications/initialized", "initialized"] {
+            let notif = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: None,
+                method: method.to_string(),
+                params: None,
+            };
+            assert!(handle_request(&notif).is_none());
+        }
+    }
+
+    #[test]
+    fn test_mcp_unknown_method_and_missing_params() {
+        let unknown = handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "no/such/method".to_string(),
+            params: None,
+        })
+        .expect("error response");
+        assert_eq!(unknown.error.unwrap().code, -32601);
+
+        for method in ["tools/call", "resources/read", "prompts/get"] {
+            let resp = handle_request(&JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(2)),
+                method: method.to_string(),
+                params: Some(json!({})),
+            })
+            .expect("error response");
+            assert_eq!(resp.error.unwrap().code, -32602, "method={}", method);
+        }
+    }
+
+    #[test]
+    fn test_mcp_resources_list_and_read_valid_and_invalid() {
+        let list_resp = handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(3)),
+            method: "resources/list".to_string(),
+            params: None,
+        })
+        .expect("resources/list response");
+        let list_res = list_resp.result.expect("result");
+        let resources = list_res["resources"].as_array().expect("resources array");
+        assert!(resources.iter().any(|r| r["uri"] == "vn://chapter/test_chapter.json"));
+        assert!(!resources.iter().any(|r| r["name"] == "settings.json"));
+
+        let ok_read = handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(4)),
+            method: "resources/read".to_string(),
+            params: Some(json!({ "uri": "vn://chapter/test_chapter.json" })),
+        })
+        .expect("read response");
+        assert!(ok_read.error.is_none());
+        let text = ok_read.result.unwrap()["contents"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("Kapitel 1: Das Treffen"));
+
+        for bad_uri in ["file://test_chapter.json", "vn://chapter/does_not_exist_999.json"] {
+            let bad = handle_request(&JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(5)),
+                method: "resources/read".to_string(),
+                params: Some(json!({ "uri": bad_uri })),
+            })
+            .expect("error response");
+            assert_eq!(bad.error.unwrap().code, -32000, "uri={}", bad_uri);
+        }
+    }
+
+    #[test]
+    fn test_mcp_prompts_get_valid_and_unknown() {
+        let scene_resp = handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(6)),
+            method: "prompts/get".to_string(),
+            params: Some(json!({
+                "name": "create_vn_scene",
+                "arguments": { "scene_idea": "Geheimnis im Regen", "characters": "Alice" }
+            })),
+        })
+        .expect("prompt response");
+        let scene_text = scene_resp.result.unwrap()["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(scene_text.contains("Geheimnis im Regen"));
+        assert!(scene_text.contains("Alice"));
+
+        let review_resp = handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(7)),
+            method: "prompts/get".to_string(),
+            params: Some(json!({
+                "name": "review_and_fix_chapter",
+                "arguments": { "chapter_path": "story.json" }
+            })),
+        })
+        .expect("prompt response");
+        let review_text = review_resp.result.unwrap()["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(review_text.contains("story.json"));
+
+        let unknown = handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(8)),
+            method: "prompts/get".to_string(),
+            params: Some(json!({ "name": "nonexistent_prompt" })),
+        })
+        .expect("error response");
+        assert_eq!(unknown.error.unwrap().code, -32601);
+
+        let prod_resp = handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(9)),
+            method: "prompts/get".to_string(),
+            params: Some(json!({
+                "name": "produce_voiced_chapter",
+                "arguments": { "title": "Prolog", "chapter_path": "prolog.json" }
+            })),
+        })
+        .expect("produce prompt response");
+        let prod_text = prod_resp.result.unwrap()["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(prod_text.contains("Prolog"));
+        assert!(prod_text.contains("prolog.json"));
+        assert!(prod_text.contains("bind_voice_lines"));
     }
 }
