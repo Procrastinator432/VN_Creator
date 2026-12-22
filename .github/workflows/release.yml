@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit and GUI tests
+        run: cargo test --locked
+      - name: Run clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package Windows release archive
+        shell: pwsh
+        run: Compress-Archive -Path target/release/VN_Creator.exe, README.md, LICENSE -DestinationPath VN_Creator-windows-x86_64.zip -Force
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VN_Creator-windows-x86_64
+          path: VN_Creator-windows-x86_64.zip
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: VN_Creator-windows-x86_64.zip
+          generate_release_notes: true

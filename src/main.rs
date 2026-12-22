@@ -521,7 +521,7 @@ fn setup_custom_theme(ctx: &egui::Context) {
 }
 
 fn print_cli_help() {
-    println!("VN Creator - Visual Novel Studio & Player (v1.1.0)");
+    println!("VN Creator - Visual Novel Studio & Player (v{})", env!("CARGO_PKG_VERSION"));
     println!("\nVerwendung:");
     println!("  VN_Creator                   Startet die GUI im Hauptmenü");
     println!("  VN_Creator --mcp             Startet den Model Context Protocol (MCP) Server über stdio");

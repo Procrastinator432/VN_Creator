@@ -175,7 +175,7 @@ fn handle_request(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
                 },
                 "serverInfo": {
                     "name": "vn-creator",
-                    "version": "1.1.0"
+                    "version": env!("CARGO_PKG_VERSION")
                 }
             });
             Some(JsonRpcResponse::success(id, result))

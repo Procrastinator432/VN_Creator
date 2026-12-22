@@ -128,10 +128,10 @@ Oder direkt mit dem kompilierten Binary:
 ## Ordnerstruktur
 
 - `src/models.rs`: Datenmodell (`Chapter`, `Action`, `Theme`, `SaveState`).
-- `src/player.rs`: GUI-Player mit Text-Animationen, Audio und Verzweigungen.
+- `src/player/`: Modularer GUI-Player (`mod.rs`, `state.rs`, `audio.rs`, `render.rs`, `tests.rs`) mit Text-Animationen, Audio und Verzweigungen.
 - `src/editor.rs`: Visueller Kapitel-Editor mit Datei-/Audio-Browser, Live-Validierung und Story-Graph-Inspektor.
-- `src/project_editor.rs`: Projekt-Studio UI für `project.json` (Kapitel-Liste, Charakter-Registry & Ausdrücke, Bundle-Export).
-- `src/mcp/`: Integrierter Model Context Protocol Server (`mod.rs`, `protocol.rs`, `tools.rs`, `validation.rs`).
+- `src/project_editor.rs`: Projekt-Studio UI für `project.json` (Kapitel-Liste, Charakter-Registry & Ausdrücke, Bundle-Export, KI-Produktions-Tab).
+- `src/mcp/`: Integrierter Model Context Protocol Server (`mod.rs`, `protocol.rs`, `validation.rs`, `tools/{mod,schemas,chapters,project,assets,export,tests}.rs`).
 - `assets/`: Medienordner für Bilder (`pictures/backgrounds`, `pictures/characters`, `pictures/frames`) und Audio (`audio/music`, `audio/voices`, `audio/sfx`).
 
 ---
