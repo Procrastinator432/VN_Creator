@@ -10,10 +10,39 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
 const MAX_UNDO_STEPS: usize = 50;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorActionFilter {
+    #[default]
+    All,
+    Dialogue,
+    Media,
+    Flow,
+    Variables,
+    IssuesOnly,
+}
+
+impl EditorActionFilter {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "Alle",
+            Self::Dialogue => "💬 Dialoge",
+            Self::Media => "🎨 Medien",
+            Self::Flow => "🔀 Fluss",
+            Self::Variables => "🚩 Variablen",
+            Self::IssuesOnly => "⚠ Probleme",
+        }
+    }
+}
+
 pub struct VnEditor {
     pub chapter: Chapter,
     last_saved_chapter: Chapter,
     snapshot_chapter: Chapter,
+    pub current_file_path: Option<PathBuf>,
+    status_message: Option<String>,
+    pub search_query: String,
+    pub filter_kind: EditorActionFilter,
+    pending_chapter_switch: Option<String>,
     undo_stack: Vec<Chapter>,
     redo_stack: Vec<Chapter>,
     cached_validation_chapter: Option<Chapter>,
@@ -50,6 +79,11 @@ impl VnEditor {
             chapter: empty_chapter.clone(),
             last_saved_chapter: empty_chapter.clone(),
             snapshot_chapter: empty_chapter,
+            current_file_path: None,
+            status_message: None,
+            search_query: String::new(),
+            filter_kind: EditorActionFilter::All,
+            pending_chapter_switch: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             cached_validation_chapter: None,
@@ -74,6 +108,151 @@ impl VnEditor {
         editor.snapshot_chapter = chapter.clone();
         editor.chapter = chapter;
         editor
+    }
+
+    pub fn with_chapter_and_path(chapter: Chapter, path: PathBuf) -> Self {
+        let mut editor = Self::with_chapter(chapter);
+        editor.current_file_path = Some(path);
+        editor
+    }
+
+    pub fn save_to_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        for action in &mut self.chapter.actions {
+            match action {
+                Action::SetBackground { image_path, .. } => {
+                    Self::process_asset_path(image_path, "assets/pictures/backgrounds");
+                }
+                Action::ShowCharacter { image_path, .. } => {
+                    Self::process_asset_path(image_path, "assets/pictures/characters");
+                }
+                Action::Dialogue { audio_path, .. } => {
+                    Self::process_optional_asset_path(audio_path, "assets/audio/voices");
+                }
+                Action::PlayMusic { audio_path } => {
+                    Self::process_asset_path(audio_path, "assets/audio/music");
+                }
+                Action::PlaySound { audio_path } => {
+                    Self::process_asset_path(audio_path, "assets/audio/sfx");
+                }
+                _ => {}
+            }
+        }
+        if let Some(theme) = &mut self.chapter.theme {
+            Self::process_optional_asset_path(
+                &mut theme.character_frame_image,
+                "assets/pictures/frames",
+            );
+        }
+        let json_str = serde_json::to_string_pretty(&self.chapter)
+            .map_err(|e| format!("Fehler bei der Serialisierung:\n\n{}", e))?;
+        std::fs::write(path, json_str)
+            .map_err(|e| format!("Fehler beim Speichern der Datei:\n\n{}", e))?;
+        self.last_saved_chapter = self.chapter.clone();
+        self.current_file_path = Some(path.to_path_buf());
+        self.status_message = Some(format!("Gespeichert: {}", path.display()));
+        Ok(())
+    }
+
+    pub fn load_from_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let s = std::fs::read_to_string(path)
+            .map_err(|e| format!("Konnte Datei '{}' nicht öffnen:\n\n{}", path.display(), e))?;
+        let loaded: Chapter = serde_json::from_str(&s)
+            .map_err(|e| format!("Fehler beim Parsen der Datei '{}':\n\n{}", path.display(), e))?;
+        self.chapter = loaded.clone();
+        self.last_saved_chapter = loaded.clone();
+        self.snapshot_chapter = loaded;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.cached_validation_chapter = None;
+        self.cached_graph = None;
+        self.collapsed_states = vec![false; self.chapter.actions.len()];
+        self.selected_action = None;
+        self.audio_durations.clear();
+        self.current_file_path = Some(path.to_path_buf());
+        self.status_message = Some(format!("Geladen: {}", path.display()));
+        Ok(())
+    }
+
+    fn action_matches_filter(
+        action: &Action,
+        filter: EditorActionFilter,
+        query_lower: &str,
+        has_issue: bool,
+    ) -> bool {
+        let category_ok = match filter {
+            EditorActionFilter::All => true,
+            EditorActionFilter::Dialogue => matches!(action, Action::Dialogue { .. }),
+            EditorActionFilter::Media => matches!(
+                action,
+                Action::SetBackground { .. }
+                    | Action::ShowCharacter { .. }
+                    | Action::HideCharacter { .. }
+                    | Action::PlayMusic { .. }
+                    | Action::PlaySound { .. }
+                    | Action::ScreenEffect { .. }
+            ),
+            EditorActionFilter::Flow => matches!(
+                action,
+                Action::Label { .. }
+                    | Action::Jump { .. }
+                    | Action::Choice { .. }
+                    | Action::LoadChapter { .. }
+                    | Action::JumpIf { .. }
+            ),
+            EditorActionFilter::Variables => matches!(
+                action,
+                Action::SetVar { .. } | Action::AddVar { .. } | Action::JumpIf { .. }
+            ),
+            EditorActionFilter::IssuesOnly => has_issue,
+        };
+        if !category_ok {
+            return false;
+        }
+        if query_lower.is_empty() {
+            return true;
+        }
+        let contains = |s: &str| s.to_lowercase().contains(query_lower);
+        match action {
+            Action::SetBackground { image_path, .. } => contains(image_path),
+            Action::ShowCharacter {
+                character_id,
+                image_path,
+                expression,
+                ..
+            } => {
+                contains(character_id)
+                    || contains(image_path)
+                    || expression.as_deref().is_some_and(contains)
+            }
+            Action::HideCharacter { character_id } => contains(character_id),
+            Action::Dialogue {
+                speaker_name,
+                text,
+                audio_path,
+            } => {
+                contains(text)
+                    || speaker_name.as_deref().is_some_and(contains)
+                    || audio_path.as_deref().is_some_and(contains)
+            }
+            Action::PlayMusic { audio_path } | Action::PlaySound { audio_path } => {
+                contains(audio_path)
+            }
+            Action::Label { name } => contains(name),
+            Action::Jump { target_label } => contains(target_label),
+            Action::Choice { question, options } => {
+                contains(question)
+                    || options
+                        .iter()
+                        .any(|o| contains(&o.text) || contains(&o.target_label))
+            }
+            Action::LoadChapter { chapter_path } => contains(chapter_path),
+            Action::SetVar { name, .. } | Action::AddVar { name, .. } => contains(name),
+            Action::JumpIf {
+                condition,
+                target_label,
+            } => contains(&condition.var) || contains(target_label),
+            Action::ScreenEffect { effect, .. } => contains(effect.as_str()),
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -484,17 +663,25 @@ impl VnEditor {
 
         let can_undo = !self.undo_stack.is_empty();
         let can_redo = !self.redo_stack.is_empty();
+        let is_dirty_now = self.is_dirty();
         let mut did_load = false;
         let mut structural_edit = false;
         let mut action_to_duplicate: Option<usize> = None;
+        let mut pending_save_path: Option<PathBuf> = None;
+        let mut pending_load_path: Option<PathBuf> = None;
 
         let VnEditor {
             chapter,
-            last_saved_chapter,
-            snapshot_chapter,
-            undo_stack,
-            redo_stack,
-            cached_validation_chapter,
+            last_saved_chapter: _,
+            snapshot_chapter: _,
+            current_file_path,
+            status_message,
+            search_query,
+            filter_kind,
+            pending_chapter_switch,
+            undo_stack: _,
+            redo_stack: _,
+            cached_validation_chapter: _,
             cached_validation,
             cached_graph,
             show_validation_panel,
@@ -558,72 +745,110 @@ impl VnEditor {
                 *selected_action = None;
             }
 
+        if let Some(switch_target) = pending_chapter_switch.clone() {
+            let mut cancel = false;
+            let mut confirm = false;
+            egui::Window::new("⚠ Kapitel wechseln")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!(
+                        "Ungespeicherte Änderungen verwerfen und '{}' öffnen?",
+                        switch_target
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("❌ Abbrechen").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("✅ Verwerfen & wechseln").clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            if cancel {
+                *pending_chapter_switch = None;
+            } else if confirm {
+                pending_load_path = Some(PathBuf::from(switch_target));
+                *pending_chapter_switch = None;
+            }
+        }
+
         egui::Panel::top("top_panel").show_inside(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
+                let default_file_name = || {
+                    let safe_title: String = chapter
+                        .title
+                        .trim()
+                        .replace(' ', "_")
+                        .chars()
+                        .filter(|c| !r#"<>:"/\|?*"#.contains(*c))
+                        .collect();
+                    if safe_title.is_empty() {
+                        "neues_kapitel.json".to_string()
+                    } else {
+                        format!("{}.json", safe_title)
+                    }
+                };
+
                 if ui.button("💾 Speichern").clicked() || trigger_save {
-                    let safe_title: String = chapter.title.trim().replace(" ", "_").chars().filter(|c| !r#"<>:"/\|?*"#.contains(*c)).collect();
-                    let name = if safe_title.is_empty() { "neues_kapitel.json".to_string() } else { format!("{}.json", safe_title) };
-                    if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name(&name).save_file() {
-                        for action in &mut chapter.actions {
-                            match action {
-                                Action::SetBackground { image_path, .. } => Self::process_asset_path(image_path, "assets/pictures/backgrounds"),
-                                Action::ShowCharacter { image_path, .. } => Self::process_asset_path(image_path, "assets/pictures/characters"),
-                                Action::HideCharacter { .. } => {},
-                                Action::Label { .. } => {},
-                                Action::Jump { .. } => {},
-                                Action::Choice { .. } => {},
-                                Action::LoadChapter { .. } => {},
-                                Action::SetVar { .. } => {},
-                                Action::AddVar { .. } => {},
-                                Action::JumpIf { .. } => {},
-                                Action::ScreenEffect { .. } => {},
-                                Action::Dialogue { audio_path, .. } => Self::process_optional_asset_path(audio_path, "assets/audio/voices"),
-                                Action::PlayMusic { audio_path } => Self::process_asset_path(audio_path, "assets/audio/music"),
-                                Action::PlaySound { audio_path } => Self::process_asset_path(audio_path, "assets/audio/sfx"),
-                            }
-                        }
-                        if let Some(theme) = &mut chapter.theme {
-                            Self::process_optional_asset_path(&mut theme.character_frame_image, "assets/pictures/frames");
-                        }
-                        match serde_json::to_string_pretty(&chapter) {
-                            Ok(json_str) => {
-                                if let Err(e) = std::fs::write(&path, json_str) {
-                                    *error_message = Some(format!("Fehler beim Speichern der Datei:\n\n{}", e));
-                                } else {
-                                    *last_saved_chapter = chapter.clone();
-                                }
-                            }
-                            Err(e) => {
-                                *error_message = Some(format!("Fehler bei der Serialisierung:\n\n{}", e));
-                            }
+                    if let Some(path) = current_file_path.clone() {
+                        pending_save_path = Some(path);
+                    } else {
+                        let name = default_file_name();
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("JSON", &["json"])
+                            .set_file_name(&name)
+                            .save_file()
+                        {
+                            pending_save_path = Some(path);
                         }
                     }
                 }
-                if ui.button("📂 Laden").clicked()
-                    && let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
-                        match std::fs::read_to_string(&path) {
-                            Ok(s) => match serde_json::from_str::<Chapter>(&s) {
-                                Ok(loaded) => {
-                                    *chapter = loaded.clone();
-                                    *last_saved_chapter = loaded.clone();
-                                    *snapshot_chapter = loaded;
-                                    undo_stack.clear();
-                                    redo_stack.clear();
-                                    *cached_validation_chapter = None;
-                                    *collapsed_states = vec![false; chapter.actions.len()];
-                                    *selected_action = None;
-                                    audio_durations.clear();
-                                    did_load = true;
-                                }
-                                Err(e) => {
-                                    *error_message = Some(format!("Fehler beim Parsen der Datei '{}':\n\n{}", path.display(), e));
-                                }
-                            },
-                            Err(e) => {
-                                *error_message = Some(format!("Konnte Datei '{}' nicht öffnen:\n\n{}", path.display(), e));
-                            }
-                        }
+                if ui.button("💾 Speichern unter...").clicked() {
+                    let name = current_file_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(default_file_name);
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("JSON", &["json"])
+                        .set_file_name(&name)
+                        .save_file()
+                    {
+                        pending_save_path = Some(path);
                     }
+                }
+                if ui.button("📂 Laden").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("JSON", &["json"])
+                        .pick_file()
+                {
+                    pending_load_path = Some(path);
+                }
+                if let Some(proj) = project
+                    && !proj.chapters.is_empty()
+                {
+                    egui::ComboBox::from_id_salt("editor_switch_chapter")
+                        .selected_text("📚 Kapitel...")
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for ch in &proj.chapters {
+                                let is_current = current_file_path
+                                    .as_ref()
+                                    .is_some_and(|p| p.to_string_lossy().replace('\\', "/") == *ch);
+                                if ui.selectable_label(is_current, ch).clicked() {
+                                    if is_dirty_now {
+                                        *pending_chapter_switch = Some(ch.clone());
+                                    } else {
+                                        pending_load_path = Some(PathBuf::from(ch));
+                                    }
+                                }
+                            }
+                        });
+                }
 
                 ui.separator();
                 if ui.add_enabled(can_undo, egui::Button::new("↩ Undo")).clicked() {
@@ -670,7 +895,24 @@ impl VnEditor {
         });
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
-            ui.heading("Visual Novel Editor");
+            ui.horizontal(|ui| {
+                ui.heading("Visual Novel Editor");
+                if let Some(path) = current_file_path.as_ref() {
+                    let marker = if is_dirty_now { " ●" } else { "" };
+                    ui.label(
+                        egui::RichText::new(format!("({}{})", path.display(), marker))
+                            .weak()
+                            .small(),
+                    );
+                } else if is_dirty_now {
+                    ui.label(egui::RichText::new("● Ungespeichert").color(egui::Color32::YELLOW).small());
+                }
+                if let Some(msg) = status_message.as_ref() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(msg).weak().small());
+                    });
+                }
+            });
             ui.separator();
 
             if *show_validation_panel
@@ -703,6 +945,8 @@ impl VnEditor {
                                             if idx < collapsed_states.len() {
                                                 collapsed_states[idx] = false;
                                             }
+                                            *filter_kind = EditorActionFilter::All;
+                                            search_query.clear();
                                         }
                                     } else {
                                         ui.label(text);
@@ -826,6 +1070,8 @@ impl VnEditor {
                             if idx < collapsed_states.len() {
                                 collapsed_states[idx] = false;
                             }
+                            *filter_kind = EditorActionFilter::All;
+                            search_query.clear();
                         }
                     });
                 ui.add_space(8.0);
@@ -902,7 +1148,7 @@ impl VnEditor {
 
             ui.add_space(20.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("Aktionen");
                 if ui.button("🔽 Alle auf").clicked() {
                     collapsed_states.fill(false);
@@ -969,9 +1215,62 @@ impl VnEditor {
                 volume: settings.volume_master,
             };
 
+            let query_lower = search_query.trim().to_lowercase();
+            let filter_active = *filter_kind != EditorActionFilter::All || !query_lower.is_empty();
+            let visible_flags: Vec<bool> = chapter
+                .actions
+                .iter()
+                .enumerate()
+                .map(|(i, act)| {
+                    let has_issue = cached_validation
+                        .as_ref()
+                        .is_some_and(|v| v.issues.iter().any(|iss| iss.action_index == Some(i)));
+                    Self::action_matches_filter(act, *filter_kind, &query_lower, has_issue)
+                })
+                .collect();
+            let visible_count = visible_flags.iter().filter(|&&v| v).count();
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label("🔍 Filter:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut *search_query)
+                        .desired_width(180.0)
+                        .hint_text("Text, Sprecher, Label..."),
+                );
+                egui::ComboBox::from_id_salt("editor_action_filter")
+                    .selected_text(filter_kind.as_str())
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for kind in [
+                            EditorActionFilter::All,
+                            EditorActionFilter::Dialogue,
+                            EditorActionFilter::Media,
+                            EditorActionFilter::Flow,
+                            EditorActionFilter::Variables,
+                            EditorActionFilter::IssuesOnly,
+                        ] {
+                            ui.selectable_value(filter_kind, kind, kind.as_str());
+                        }
+                    });
+                if filter_active {
+                    ui.label(
+                        egui::RichText::new(format!("{} / {} Aktionen", visible_count, chapter.actions.len()))
+                            .weak(),
+                    );
+                    if ui.button("✖ Filter zurücksetzen").clicked() {
+                        *filter_kind = EditorActionFilter::All;
+                        search_query.clear();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+
             egui::ScrollArea::vertical().show(ui, |ui| {
                 #[allow(clippy::needless_range_loop)]
                 for index in 0..chapter.actions.len() {
+                    if !visible_flags[index] {
+                        continue;
+                    }
                     ui.push_id(index, |ui| {
                         let is_collapsed = collapsed_states[index];
                         let is_selected = Some(index) == *selected_action;
@@ -1311,6 +1610,17 @@ impl VnEditor {
             }
         });
 
+        if let Some(path) = pending_load_path {
+            match self.load_from_path(&path) {
+                Ok(()) => did_load = true,
+                Err(err) => self.error_message = Some(err),
+            }
+        } else if let Some(path) = pending_save_path
+            && let Err(err) = self.save_to_path(&path)
+        {
+            self.error_message = Some(err);
+        }
+
         if !did_load {
             if trigger_undo {
                 self.undo();
@@ -1578,5 +1888,84 @@ mod tests {
         harness.run_steps(2);
         assert_eq!(harness.state().selected_action, Some(1));
         assert!(!harness.state().collapsed_states[1]);
+    }
+
+    #[test]
+    fn test_editor_save_to_path_and_load_from_path_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "vn_creator_editor_saveload_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("saved_chapter.json");
+
+        let chapter = Chapter {
+            title: "SaveTest".to_string(),
+            theme: None,
+            actions: vec![Action::Dialogue {
+                speaker_name: Some("Alice".to_string()),
+                text: "Gespeichert!".to_string(),
+                audio_path: None,
+            }],
+        };
+
+        let mut editor = VnEditor::with_chapter(chapter);
+        editor.chapter.title = "Geändert".to_string();
+        assert!(editor.is_dirty());
+        assert!(editor.current_file_path.is_none());
+
+        editor.save_to_path(&path).expect("save_to_path succeeds");
+        assert!(!editor.is_dirty());
+        assert_eq!(editor.current_file_path.as_deref(), Some(path.as_path()));
+
+        let mut loader = VnEditor::new();
+        loader.load_from_path(&path).expect("load_from_path succeeds");
+        assert_eq!(loader.chapter.title, "Geändert");
+        assert_eq!(loader.current_file_path.as_deref(), Some(path.as_path()));
+        assert!(!loader.is_dirty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ui_editor_search_and_type_filter_hides_non_matching_actions() {
+        use egui_kittest::kittest::Queryable;
+
+        let chapter = Chapter {
+            title: "FilterUI".to_string(),
+            theme: None,
+            actions: vec![
+                Action::SetBackground {
+                    image_path: "assets/bg.png".to_string(),
+                    transition: None,
+                },
+                Action::Dialogue {
+                    speaker_name: Some("Alice".to_string()),
+                    text: "Hallo Welt".to_string(),
+                    audio_path: None,
+                },
+                Action::SetVar {
+                    name: "met_alice".to_string(),
+                    value: VarValue::Bool(true),
+                },
+            ],
+        };
+
+        let mut editor = VnEditor::with_chapter(chapter);
+        editor.filter_kind = EditorActionFilter::Dialogue;
+        editor.search_query = "Hallo".to_string();
+        let mut harness = make_editor_harness(editor);
+        harness.run_steps(2);
+
+        assert!(harness.query_by_label("💬 Dialog").is_some());
+        assert!(harness.query_by_label("🌄 Hintergrund").is_none());
+        assert!(harness.query_by_label_contains("1 / 3 Aktionen").is_some());
+
+        harness.get_by_label("✖ Filter zurücksetzen").click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("🌄 Hintergrund").is_some());
+        assert_eq!(harness.state().filter_kind, EditorActionFilter::All);
+        assert!(harness.state().search_query.is_empty());
     }
 }

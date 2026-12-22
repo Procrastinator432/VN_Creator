@@ -251,6 +251,234 @@ pub fn analyze_story_graph(chapter: &Chapter) -> StoryGraphAnalysis {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceScriptLine {
+    pub action_index: usize,
+    pub speaker: Option<String>,
+    pub character_id: Option<String>,
+    pub voice_profile: Option<String>,
+    pub text: String,
+    pub audio_path: Option<String>,
+    pub needs_voice: bool,
+    pub suggested_filename: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingAssetItem {
+    pub category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_index: Option<usize>,
+    pub path: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterProductionPlan {
+    pub chapter_title: String,
+    pub total_dialogues: usize,
+    pub voiced_dialogues: usize,
+    pub missing_voice_count: usize,
+    pub voice_lines: Vec<VoiceScriptLine>,
+    pub missing_assets: Vec<MissingAssetItem>,
+}
+
+fn sanitize_slug(input: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut last_underscore = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_underscore = false;
+        } else if !last_underscore && !out.is_empty() {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn build_production_plan(
+    chapter: &Chapter,
+    chapter_slug: &str,
+    base_dir: Option<&Path>,
+    project: Option<&ProjectManifest>,
+) -> ChapterProductionPlan {
+    let slug = sanitize_slug(chapter_slug, "chapter");
+    let asset_exists = |p: &str| -> bool {
+        if p.trim().is_empty() {
+            return false;
+        }
+        match base_dir {
+            Some(root) => root.join(p).exists(),
+            None => true,
+        }
+    };
+
+    let mut total_dialogues = 0;
+    let mut voiced_dialogues = 0;
+    let mut missing_voice_count = 0;
+    let mut voice_lines = Vec::new();
+    let mut missing_assets = Vec::new();
+
+    let effective_theme = chapter
+        .theme
+        .as_ref()
+        .or_else(|| project.and_then(|p| p.default_theme.as_ref()));
+    if let Some(theme) = effective_theme
+        && let Some(frame) = theme.character_frame_image.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !asset_exists(frame)
+    {
+        missing_assets.push(MissingAssetItem {
+            category: "frame".to_string(),
+            action_index: None,
+            path: frame.to_string(),
+            detail: "Charakter-Rahmen (Theme)".to_string(),
+        });
+    }
+
+    for (idx, action) in chapter.actions.iter().enumerate() {
+        match action {
+            Action::SetBackground { image_path, .. } => {
+                if image_path.trim().is_empty() || !asset_exists(image_path) {
+                    missing_assets.push(MissingAssetItem {
+                        category: "background".to_string(),
+                        action_index: Some(idx),
+                        path: image_path.clone(),
+                        detail: "Hintergrundbild".to_string(),
+                    });
+                }
+            }
+            Action::ShowCharacter {
+                character_id,
+                image_path,
+                expression,
+                ..
+            } => {
+                let resolved = project
+                    .map(|p| p.resolve_character_sprite(character_id, image_path, expression.as_deref()))
+                    .unwrap_or_else(|| image_path.clone());
+                if resolved.trim().is_empty() || !asset_exists(&resolved) {
+                    missing_assets.push(MissingAssetItem {
+                        category: "character".to_string(),
+                        action_index: Some(idx),
+                        path: resolved,
+                        detail: format!(
+                            "Charakter '{}' (Ausdruck: {})",
+                            character_id,
+                            expression.as_deref().unwrap_or("-")
+                        ),
+                    });
+                }
+            }
+            Action::PlayMusic { audio_path } => {
+                if !audio_path.trim().is_empty() && !asset_exists(audio_path) {
+                    missing_assets.push(MissingAssetItem {
+                        category: "music".to_string(),
+                        action_index: Some(idx),
+                        path: audio_path.clone(),
+                        detail: "Hintergrundmusik".to_string(),
+                    });
+                }
+            }
+            Action::PlaySound { audio_path } => {
+                if audio_path.trim().is_empty() || !asset_exists(audio_path) {
+                    missing_assets.push(MissingAssetItem {
+                        category: "sfx".to_string(),
+                        action_index: Some(idx),
+                        path: audio_path.clone(),
+                        detail: "Soundeffekt".to_string(),
+                    });
+                }
+            }
+            Action::LoadChapter { chapter_path } => {
+                if chapter_path.trim().is_empty() || !asset_exists(chapter_path) {
+                    missing_assets.push(MissingAssetItem {
+                        category: "chapter".to_string(),
+                        action_index: Some(idx),
+                        path: chapter_path.clone(),
+                        detail: "Folgekapitel".to_string(),
+                    });
+                }
+            }
+            Action::Dialogue {
+                speaker_name,
+                text,
+                audio_path,
+            } => {
+                total_dialogues += 1;
+                let profile = project.and_then(|p| {
+                    speaker_name
+                        .as_deref()
+                        .and_then(|s| p.find_character(s))
+                });
+                let character_id = profile.map(|p| p.id.clone());
+                let voice_profile = profile.and_then(|p| p.voice_profile.clone());
+                let speaker = speaker_name
+                    .clone()
+                    .or_else(|| profile.map(|p| p.display_name.clone()));
+
+                let speaker_slug = sanitize_slug(
+                    character_id
+                        .as_deref()
+                        .or(speaker_name.as_deref())
+                        .unwrap_or("narrator"),
+                    "narrator",
+                );
+                let suggested_filename =
+                    format!("assets/audio/voices/{}_{:03}_{}.mp3", slug, idx, speaker_slug);
+
+                let audio_clean = audio_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let audio_exists = audio_clean.map(asset_exists).unwrap_or(false);
+                let needs_voice = !audio_exists;
+                if needs_voice {
+                    missing_voice_count += 1;
+                    if let Some(p) = audio_clean {
+                        missing_assets.push(MissingAssetItem {
+                            category: "voice".to_string(),
+                            action_index: Some(idx),
+                            path: p.to_string(),
+                            detail: speaker_name
+                                .clone()
+                                .unwrap_or_else(|| "Erzähler".to_string()),
+                        });
+                    }
+                } else {
+                    voiced_dialogues += 1;
+                }
+
+                voice_lines.push(VoiceScriptLine {
+                    action_index: idx,
+                    speaker,
+                    character_id,
+                    voice_profile,
+                    text: text.clone(),
+                    audio_path: audio_path.clone(),
+                    needs_voice,
+                    suggested_filename,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    ChapterProductionPlan {
+        chapter_title: chapter.title.clone(),
+        total_dialogues,
+        voiced_dialogues,
+        missing_voice_count,
+        voice_lines,
+        missing_assets,
+    }
+}
+
 pub fn validate_chapter_data(chapter: &Chapter, base_dir: Option<&Path>) -> ValidationResult {
     validate_chapter_data_with_project(chapter, base_dir, None)
 }
@@ -1196,5 +1424,70 @@ mod tests {
         assert!(graph.endings.iter().any(|e| e.kind == "chapter_end" && e.action_index == 9));
         let jump_if_node = graph.nodes.iter().find(|n| n.kind == "jump_if").unwrap();
         assert_eq!(jump_if_node.outgoing_targets.len(), 2);
+    }
+
+    #[test]
+    fn test_build_production_plan_voice_profiles_and_missing_assets() {
+        use crate::models::CharacterProfile;
+        use std::collections::BTreeMap;
+
+        let mut exprs = BTreeMap::new();
+        exprs.insert("happy".to_string(), "assets/missing_alice_happy.png".to_string());
+        let project = ProjectManifest {
+            title: "PlanProj".to_string(),
+            characters: vec![CharacterProfile {
+                id: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                expressions: exprs,
+                voice_profile: Some("lilynn".to_string()),
+                ..CharacterProfile::default()
+            }],
+            ..ProjectManifest::default()
+        };
+
+        let chapter = Chapter {
+            title: "Kapitel 1".to_string(),
+            theme: None,
+            actions: vec![
+                Action::SetBackground {
+                    image_path: "assets/missing_bg.png".to_string(),
+                    transition: None,
+                },
+                Action::ShowCharacter {
+                    character_id: "alice".to_string(),
+                    image_path: String::new(),
+                    expression: Some("happy".to_string()),
+                    position: None,
+                },
+                Action::Dialogue {
+                    speaker_name: Some("Alice".to_string()),
+                    text: "Hallo!".to_string(),
+                    audio_path: None,
+                },
+                Action::Dialogue {
+                    speaker_name: None,
+                    text: "Es war still.".to_string(),
+                    audio_path: Some("assets/missing_voice.mp3".to_string()),
+                },
+            ],
+        };
+
+        let plan = build_production_plan(&chapter, "Kapitel 1: Intro", Some(Path::new(".")), Some(&project));
+        assert_eq!(plan.total_dialogues, 2);
+        assert_eq!(plan.voiced_dialogues, 0);
+        assert_eq!(plan.missing_voice_count, 2);
+        assert_eq!(plan.voice_lines[0].character_id.as_deref(), Some("alice"));
+        assert_eq!(plan.voice_lines[0].voice_profile.as_deref(), Some("lilynn"));
+        assert_eq!(
+            plan.voice_lines[0].suggested_filename,
+            "assets/audio/voices/kapitel_1_intro_002_alice.mp3"
+        );
+        assert_eq!(
+            plan.voice_lines[1].suggested_filename,
+            "assets/audio/voices/kapitel_1_intro_003_narrator.mp3"
+        );
+        assert!(plan.missing_assets.iter().any(|m| m.category == "background"));
+        assert!(plan.missing_assets.iter().any(|m| m.category == "character" && m.path == "assets/missing_alice_happy.png"));
+        assert!(plan.missing_assets.iter().any(|m| m.category == "voice" && m.path == "assets/missing_voice.mp3"));
     }
 }

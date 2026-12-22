@@ -1,8 +1,9 @@
 use crate::editor::VnEditor;
 use crate::mcp::tools::{export_bundle, BundleExportOptions, BundleExportReport};
+use crate::mcp::validation::{build_production_plan, ChapterProductionPlan};
 use crate::models::{AspectRatio, Chapter, CharacterProfile, ProjectManifest, Theme};
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct ProjectEditor {
     pub manifest: ProjectManifest,
@@ -19,6 +20,10 @@ pub struct ProjectEditor {
     export_include_executable: bool,
     export_report: Option<BundleExportReport>,
     export_error: Option<String>,
+    prod_chapter_path: String,
+    prod_only_missing_voices: bool,
+    prod_plan: Option<ChapterProductionPlan>,
+    prod_error: Option<String>,
     status_message: Option<String>,
     error_message: Option<String>,
     pub pending_play_chapter: Option<String>,
@@ -41,6 +46,7 @@ impl ProjectEditor {
         } else {
             Some(0)
         };
+        let prod_chapter_path = manifest.start_chapter.clone().unwrap_or_default();
         Self {
             last_saved_manifest: manifest.clone(),
             manifest,
@@ -56,6 +62,10 @@ impl ProjectEditor {
             export_include_executable: false,
             export_report: None,
             export_error: None,
+            prod_chapter_path,
+            prod_only_missing_voices: true,
+            prod_plan: None,
+            prod_error: None,
             status_message: None,
             error_message: None,
             pending_play_chapter: None,
@@ -275,13 +285,20 @@ impl ProjectEditor {
                 {
                     self.active_tab = 2;
                 }
+                if ui
+                    .selectable_label(self.active_tab == 3, "🎙 Produktion (KI)")
+                    .clicked()
+                {
+                    self.active_tab = 3;
+                }
             });
             ui.separator();
 
             egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
                 0 => self.render_project_tab(ui),
                 1 => self.render_characters_tab(ui),
-                _ => self.render_export_tab(ui),
+                2 => self.render_export_tab(ui),
+                _ => self.render_production_tab(ui),
             });
         });
     }
@@ -747,6 +764,178 @@ impl ProjectEditor {
                 });
         }
     }
+
+    fn render_production_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label("Analysiert ein Kapitel für die KI-/TTS-Produktion (Voice-Skript inkl. voice_profile aus project.json & fehlende Medien-Assets).");
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            ui.label("Kapitel-JSON:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.prod_chapter_path)
+                    .hint_text("z.B. test_chapter.json"),
+            );
+            if !self.manifest.chapters.is_empty() {
+                let selected_label = if self.prod_chapter_path.trim().is_empty() {
+                    "Wählen..."
+                } else {
+                    self.prod_chapter_path.as_str()
+                };
+                egui::ComboBox::from_id_salt("prod_chapter_pick")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        for ch in &self.manifest.chapters {
+                            if ui
+                                .selectable_label(self.prod_chapter_path == *ch, ch)
+                                .clicked()
+                            {
+                                self.prod_chapter_path = ch.clone();
+                            }
+                        }
+                    });
+            }
+        });
+
+        ui.horizontal(|ui| {
+            if ui.button("🔍 Produktionsplan erstellen").clicked() {
+                let target = self.prod_chapter_path.trim().to_string();
+                if target.is_empty() {
+                    self.prod_plan = None;
+                    self.prod_error = Some("Bitte eine Kapitel-JSON angeben.".to_string());
+                } else {
+                    match std::fs::read_to_string(&target) {
+                        Ok(content) => match serde_json::from_str::<Chapter>(&content) {
+                            Ok(chapter) => {
+                                let stem = Path::new(&target)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("chapter");
+                                let plan = build_production_plan(
+                                    &chapter,
+                                    stem,
+                                    Some(Path::new(".")),
+                                    Some(&self.manifest),
+                                );
+                                self.prod_plan = Some(plan);
+                                self.prod_error = None;
+                            }
+                            Err(e) => {
+                                self.prod_plan = None;
+                                self.prod_error = Some(format!("Fehler beim Parsen von '{}': {}", target, e));
+                            }
+                        },
+                        Err(e) => {
+                            self.prod_plan = None;
+                            self.prod_error = Some(format!("Konnte '{}' nicht öffnen: {}", target, e));
+                        }
+                    }
+                }
+            }
+            ui.checkbox(&mut self.prod_only_missing_voices, "Nur unvertonte Dialoge anzeigen");
+        });
+
+        if let Some(err) = &self.prod_error {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(format!("❌ {}", err)).color(egui::Color32::LIGHT_RED));
+        }
+
+        if let Some(plan) = &self.prod_plan {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Vertont: {} / {} Dialoge · Fehlend: {} · Fehlende Assets: {}",
+                    plan.voiced_dialogues,
+                    plan.total_dialogues,
+                    plan.missing_voice_count,
+                    plan.missing_assets.len()
+                ))
+                .strong(),
+            );
+
+            let visible_lines: Vec<_> = plan
+                .voice_lines
+                .iter()
+                .filter(|line| !self.prod_only_missing_voices || line.needs_voice)
+                .collect();
+
+            if ui.button("📋 Voice-Skript JSON kopieren").clicked()
+                && let Ok(json_str) = serde_json::to_string_pretty(&visible_lines)
+            {
+                ui.ctx().copy_text(json_str);
+                self.status_message = Some("Voice-Skript in Zwischenablage kopiert.".to_string());
+            }
+
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Voice-Skript").strong());
+            egui::ScrollArea::vertical()
+                .id_salt("prod_voice_lines")
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    if visible_lines.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Keine offenen Dialogzeilen.")
+                                .italics()
+                                .color(egui::Color32::LIGHT_GREEN),
+                        );
+                    } else {
+                        for line in visible_lines {
+                            let icon = if line.needs_voice { "🎙" } else { "✅" };
+                            let speaker = line.speaker.as_deref().unwrap_or("Erzähler");
+                            let profile_tag = line
+                                .voice_profile
+                                .as_deref()
+                                .map(|p| format!(" [{}]", p))
+                                .unwrap_or_default();
+                            egui::Frame::default()
+                                .fill(egui::Color32::from_rgb(28, 30, 38))
+                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(70)))
+                                .corner_radius(4.0)
+                                .inner_margin(6.0)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} #{} {}{}",
+                                            icon, line.action_index, speaker, profile_tag
+                                        ))
+                                        .strong(),
+                                    );
+                                    ui.label(&line.text);
+                                    let target_audio = if line.needs_voice {
+                                        format!("Empfohlen: {}", line.suggested_filename)
+                                    } else {
+                                        format!("Audio: {}", line.audio_path.as_deref().unwrap_or("-"))
+                                    };
+                                    ui.label(egui::RichText::new(target_audio).weak().small());
+                                });
+                            ui.add_space(4.0);
+                        }
+                    }
+                });
+
+            if !plan.missing_assets.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("⚠ Fehlende Assets")
+                        .color(egui::Color32::YELLOW)
+                        .strong(),
+                );
+                for item in &plan.missing_assets {
+                    let idx_txt = item
+                        .action_index
+                        .map(|i| format!("#{} ", i))
+                        .unwrap_or_default();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "[{}] {}{} — {}",
+                            item.category, idx_txt, item.path, item.detail
+                        ))
+                        .color(egui::Color32::YELLOW)
+                        .small(),
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -850,5 +1039,38 @@ mod tests {
         harness.get_by_label("📦 Bundle-Export").click();
         harness.run_steps(2);
         assert!(harness.query_by_label("📦 Bundle jetzt exportieren").is_some());
+    }
+
+    #[test]
+    fn test_ui_project_editor_production_tab_analyzes_test_chapter() {
+        use egui_kittest::kittest::Queryable;
+
+        let path = std::env::temp_dir().join("vn_creator_unused_prod_project.json");
+        let manifest = ProjectManifest {
+            title: "Prod UI".to_string(),
+            start_chapter: Some("test_chapter.json".to_string()),
+            ..ProjectManifest::default()
+        };
+        let editor = ProjectEditor::with_manifest_and_path(manifest, path);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_ui_state(
+                |ui, ed: &mut ProjectEditor| {
+                    ed.ui(ui);
+                },
+                editor,
+            );
+        harness.step();
+
+        harness.get_by_label("🎙 Produktion (KI)").click();
+        harness.run_steps(2);
+        harness.get_by_label("🔍 Produktionsplan erstellen").click();
+        harness.run_steps(2);
+
+        let plan = harness.state().prod_plan.as_ref().expect("production plan created");
+        assert_eq!(plan.total_dialogues, 3);
+        assert_eq!(plan.voiced_dialogues, 1);
+        assert_eq!(plan.missing_voice_count, 2);
+        assert!(harness.query_by_label_contains("Vertont: 1 / 3").is_some());
     }
 }

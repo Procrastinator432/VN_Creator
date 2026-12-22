@@ -458,7 +458,7 @@ fn get_prompt_messages(name: &str, args: &Value) -> Option<Value> {
                         "content": {
                             "type": "text",
                             "text": format!(
-                                "Produziere ein vollständig vertontes Kapitel '{}' (Datei: '{}').\nPrämisse: {}\n\nWorkflow:\n1. 'get_project' prüfen und Charaktere inkl. 'expressions' & 'voice_profile' via 'upsert_character' pflegen.\n2. Bestehende Medien mit 'list_assets' abrufen; neue Dateien über 'import_asset' sauber nach assets/ kopieren.\n3. Kapitel per 'create_chapter' anlegen und Szenen schrittweise mit 'add_actions' / 'update_action' ausbauen.\n4. Verzweigungen mit 'get_story_graph' und Fehler/Assets mit 'validate_chapter' prüfen.\n5. Alle Voicelines gesammelt via 'bind_voice_lines' verknüpfen und das Ergebnis mit 'launch_player' testen.",
+                                "Produziere ein vollständig vertontes Kapitel '{}' (Datei: '{}').\nPrämisse: {}\n\nWorkflow:\n1. 'get_project' prüfen und Charaktere inkl. 'expressions' & 'voice_profile' via 'upsert_character' pflegen.\n2. Bestehende Medien mit 'list_assets' abrufen; neue Dateien über 'import_asset' sauber nach assets/ kopieren.\n3. Kapitel per 'create_chapter' anlegen und Szenen schrittweise mit 'add_actions' / 'update_action' ausbauen.\n4. Verzweigungen mit 'get_story_graph' und Fehler/Assets mit 'validate_chapter' prüfen.\n5. Mit 'get_production_plan' (only_missing_voices: true) alle offenen Voicelines inkl. 'voice_profile' & 'ready_for_bind_voice_lines' abrufen, Audios erzeugen (z.B. ComfyUI TTS) und gesammelt via 'bind_voice_lines' verknüpfen.\n6. Ergebnis mit 'launch_player' testen.",
                                 title, path, premise
                             )
                         }
@@ -508,7 +508,7 @@ mod tests {
         let resp = handle_request(&req).expect("Expected response");
         let res = resp.result.expect("Expected result");
         let tools = res["tools"].as_array().expect("Tools must be an array");
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 21);
 
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
@@ -532,6 +532,7 @@ mod tests {
             "import_asset",
             "bind_voice_lines",
             "export_bundle",
+            "get_production_plan",
         ] {
             assert!(names.contains(&expected), "missing tool {}", expected);
         }

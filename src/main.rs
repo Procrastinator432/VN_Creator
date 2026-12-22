@@ -461,7 +461,10 @@ impl VisualNovelApp {
         } else if let Some(ch_path) = pending_project_edit
             && let Some(chapter) = self.load_chapter_file(&ch_path)
         {
-            self.state = AppState::Editing(Box::new(VnEditor::with_chapter(chapter)));
+            self.state = AppState::Editing(Box::new(VnEditor::with_chapter_and_path(
+                chapter,
+                std::path::PathBuf::from(ch_path),
+            )));
         }
 
         if let Some(start_idx) = play_from_editor_idx
@@ -553,7 +556,12 @@ fn parse_cli_state(args: &[String]) -> AppState {
                 let path = &args[i + 1];
                 match std::fs::read_to_string(path) {
                     Ok(content) => match serde_json::from_str::<Chapter>(&content) {
-                        Ok(chapter) => return AppState::Editing(Box::new(VnEditor::with_chapter(chapter))),
+                        Ok(chapter) => {
+                            return AppState::Editing(Box::new(VnEditor::with_chapter_and_path(
+                                chapter,
+                                std::path::PathBuf::from(path),
+                            )));
+                        }
                         Err(e) => eprintln!("Fehler beim Parsen von '{}': {}", path, e),
                     },
                     Err(e) => eprintln!("Fehler beim Öffnen von '{}': {}", path, e),

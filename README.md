@@ -8,8 +8,8 @@ Zusätzlich verfügt VN Creator über einen integrierten **Model Context Protoco
 
 ## Features
 
-- **Projekt-Studio (`project.json`):** Visuelle Verwaltung von Projekttitel, Kapitel-Liste (inkl. Scan & Direktstart in Editor/Player), Standard-Theme, Charakter-Registry (inkl. `name_color`, `voice_profile`, `default_sprite` & `expressions`) sowie **Bundle-Export**.
-- **Editor:** Erstelle Kapitel, Dialoge, Charaktere (inkl. optionaler Rahmen-Bilder via `character_frame_image`, `expression`, `position` & Schnellauswahl aus `project.json`), Übergänge (`Fade`, `Instant`, `FadeToBlack`), Bildschirm-Effekte (`Shake`, `FlashWhite`, `FlashRed`), Variablen/Bedingungen, Entscheidungen und Folgekapitel — inkl. **Undo/Redo**, **Duplizieren**, **Live-Validierung**, **Live-Story-Graph-Inspektor** und **„▶ Ab dieser Aktion testen“**.
+- **Projekt-Studio (`project.json`):** Visuelle Verwaltung von Projekttitel, Kapitel-Liste (inkl. Scan & Direktstart in Editor/Player), Standard-Theme, Charakter-Registry (inkl. `name_color`, `voice_profile`, `default_sprite` & `expressions`), **Bundle-Export** sowie **KI-Produktions-Tab (`🎙 Produktion (KI)`)** mit Voice-Skript-Export und Fehlende-Assets-Liste.
+- **Editor:** Erstelle Kapitel, Dialoge, Charaktere (inkl. optionaler Rahmen-Bilder via `character_frame_image`, `expression`, `position` & Schnellauswahl aus `project.json`), Übergänge (`Fade`, `Instant`, `FadeToBlack`), Bildschirm-Effekte (`Shake`, `FlashWhite`, `FlashRed`), Variablen/Bedingungen, Entscheidungen und Folgekapitel — inkl. **echtem `Speichern` / `Speichern unter...`**, **Suche & Typ-Filter**, **Kapitel-Wechsler**, **Undo/Redo**, **Duplizieren**, **Live-Validierung**, **Live-Story-Graph-Inspektor** und **„▶ Ab dieser Aktion testen“**.
 - **Player:** Spiele deine erstellten Kapitel ab, inkl. Text-Animationen, Szenenübergängen, Bildschirm-Effekten, **Multi-Charakter-Bühne (3+)** mit individuellen Fades, Audio (Musik, Voice, SFX), Variablen & bedingten Choices, **Quick-Save/Load (`F5`/`F9`) & 3 Save-Slots**, **Klick-zum-Weiterlesen**, **Auto-Read**, **Skip-Modus** sowie 16:9-Querformat und 9:16-Portrait/Hochformat.
 - **Settings:** Anpassbare Tastenkürzel und globale Lautstärke.
 - **Hilfe:** Integriertes Hilfesystem.
@@ -84,7 +84,7 @@ Oder direkt mit dem kompilierten Binary:
 }
 ```
 
-### Verfügbare MCP Tools (20 Tools)
+### Verfügbare MCP Tools (21 Tools)
 
 | Tool | Beschreibung | Parameter |
 |---|---|---|
@@ -105,6 +105,7 @@ Oder direkt mit dem kompilierten Binary:
 | `import_asset` | Kopiert eine Bild- oder Audiodatei innerhalb des Workspaces in den passenden `assets/`-Ordner (inkl. Dateiendungs-Prüfung). | `source_path`, `category`, `target_name` *(optional)*, `overwrite` *(optional)* |
 | `bind_voice_lines` | Ordnet mehreren `Dialogue`-Aktionen gesammelt Voice-Audio-Dateien zu (oder entfernt sie mit `null`). | `path`, `bindings` |
 | `export_bundle` | Exportiert ein spielbares Bundle (Startkapitel + erreichbare Folgekapitel, optional `project.json`, referenzierte Assets & Executable). | `output_dir`, `entry_chapter` *(opt.)*, `project_path` *(opt.)*, `include_project`, `include_executable` |
+| `get_production_plan` | Erstellt einen KI-Produktionsplan: Voice-Skript inkl. `voice_profile` aus `project.json`, empfohlenen Voice-Dateipfaden (`ready_for_bind_voice_lines`) & fehlenden Medien-Assets. | `path` *(erforderlich)*, `project_path` *(opt.)*, `only_missing_voices` *(opt.)* |
 | `launch_player` | Startet den VN-Player in einem neuen Fenster mit dem angegebenen Kapitel zur sofortigen Vorschau. | `path` *(erforderlich)* |
 | `launch_editor` | Startet den VN-Editor in einem neuen Fenster (optional mit Kapitel). | `path` *(optional)* |
 | `get_settings` | Liefert die aktuellen Einstellungen der App (Lautstärken, Shortcuts). | *(keine)* |

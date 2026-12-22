@@ -1,8 +1,8 @@
 use crate::mcp::protocol::{CallToolResult, ToolDefinition};
 use crate::mcp::resolve_workspace_path;
 use crate::mcp::validation::{
-    analyze_story_graph, validate_chapter_data_with_project, StoryEnding, StoryLabelEntry,
-    StoryNode,
+    analyze_story_graph, build_production_plan, validate_chapter_data_with_project, StoryEnding,
+    StoryLabelEntry, StoryNode,
 };
 use crate::models::{Action, Chapter, CharacterProfile, ProjectManifest, Theme};
 use crate::settings::Settings;
@@ -681,6 +681,19 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "get_production_plan".to_string(),
+            description: "Erstellt einen KI-Produktionsplan für ein Kapitel: alle Dialogzeilen mit zugeordnetem voice_profile aus project.json, empfohlenen Voice-Dateipfaden (direkt nutzbar für TTS / ComfyUI & bind_voice_lines) sowie fehlende Medien-Assets.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Pfad zur Kapitel-JSON-Datei." },
+                    "project_path": { "type": "string", "description": "Optionaler Pfad zum Projekt-Manifest (Standard: 'project.json')." },
+                    "only_missing_voices": { "type": "boolean", "description": "Wenn true, enthält voice_lines nur unvertonte Dialogzeilen (Standard: false)." }
+                }
+            }),
+        },
     ]
 }
 
@@ -717,6 +730,7 @@ pub fn handle_tool_call(name: &str, arguments: &Value) -> CallToolResult {
         "import_asset" => tool_import_asset(arguments),
         "bind_voice_lines" => tool_bind_voice_lines(arguments),
         "export_bundle" => tool_export_bundle(arguments),
+        "get_production_plan" => tool_get_production_plan(arguments),
         unknown => CallToolResult::error(format!("Unbekanntes Tool: '{}'", unknown)),
     }
 }
@@ -2070,6 +2084,69 @@ fn tool_export_bundle(args: &Value) -> CallToolResult {
     }
 }
 
+fn tool_get_production_plan(args: &Value) -> CallToolResult {
+    let path_str = match args.get("path").and_then(|v| v.as_str()) {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => return CallToolResult::error("Fehlender Parameter: 'path'"),
+    };
+    let project_path_str = args
+        .get("project_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("project.json");
+    let only_missing_voices = args
+        .get("only_missing_voices")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let (target_path, chapter) = match read_chapter_at(path_str) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let project = match resolve_workspace_path(project_path_str) {
+        Ok(proj_abs) if proj_abs.exists() => ProjectManifest::load_from(&proj_abs),
+        Ok(_) => None,
+        Err(e) => return CallToolResult::error(e),
+    };
+
+    let chapter_slug = target_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("chapter");
+    let mut plan = build_production_plan(
+        &chapter,
+        chapter_slug,
+        Some(Path::new(".")),
+        project.as_ref(),
+    );
+
+    let ready_for_bind_voice_lines: Vec<Value> = plan
+        .voice_lines
+        .iter()
+        .filter(|line| line.needs_voice)
+        .map(|line| {
+            json!({
+                "action_index": line.action_index,
+                "audio_path": line.suggested_filename
+            })
+        })
+        .collect();
+
+    if only_missing_voices {
+        plan.voice_lines.retain(|line| line.needs_voice);
+    }
+
+    CallToolResult::json(&json!({
+        "path": path_str,
+        "chapter_title": plan.chapter_title,
+        "total_dialogues": plan.total_dialogues,
+        "voiced_dialogues": plan.voiced_dialogues,
+        "missing_voice_count": plan.missing_voice_count,
+        "voice_lines": plan.voice_lines,
+        "missing_assets": plan.missing_assets,
+        "ready_for_bind_voice_lines": ready_for_bind_voice_lines
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2735,5 +2812,63 @@ mod tests {
         assert!(Path::new(&format!("{}/{}", out_dir, ch2_path)).exists());
         assert!(Path::new(&format!("{}/{}", out_dir, proj_path)).exists());
         assert!(Path::new(&format!("{}/assets/test/backgrounds/school_gate.png", out_dir)).exists());
+    }
+
+    #[test]
+    fn test_get_production_plan_matches_profiles_and_filters_missing() {
+        let dir = TempWorkspaceDir::new("mcp_prod_plan");
+        let proj_path = dir.join_rel("project.json");
+        let ch_path = dir.join_rel("intro.json");
+
+        assert!(!tool_save_project(&json!({
+            "path": proj_path,
+            "project": {
+                "title": "ProdTest",
+                "characters": [
+                    {
+                        "id": "alice",
+                        "display_name": "Alice",
+                        "voice_profile": "lilynn"
+                    }
+                ],
+                "chapters": [ch_path]
+            }
+        }))
+        .is_error);
+
+        assert!(!tool_create_chapter(&json!({
+            "path": ch_path,
+            "title": "Intro",
+            "actions": [
+                { "Dialogue": { "speaker_name": "Alice", "text": "Schon vertont", "audio_path": "assets/test/audio/voice/alice_hello.ogg" } },
+                { "Dialogue": { "speaker_name": "Alice", "text": "Noch offen", "audio_path": null } }
+            ]
+        }))
+        .is_error);
+
+        let full = tool_get_production_plan(&json!({
+            "path": ch_path,
+            "project_path": proj_path,
+            "only_missing_voices": false
+        }));
+        assert!(!full.is_error, "err: {}", full.content[0].text);
+        let full_val: Value = serde_json::from_str(&full.content[0].text).unwrap();
+        assert_eq!(full_val["total_dialogues"], 2);
+        assert_eq!(full_val["voiced_dialogues"], 1);
+        assert_eq!(full_val["missing_voice_count"], 1);
+        assert_eq!(full_val["voice_lines"].as_array().unwrap().len(), 2);
+        assert_eq!(full_val["voice_lines"][1]["voice_profile"], "lilynn");
+        assert_eq!(full_val["ready_for_bind_voice_lines"].as_array().unwrap().len(), 1);
+        assert_eq!(full_val["ready_for_bind_voice_lines"][0]["action_index"], 1);
+
+        let filtered = tool_get_production_plan(&json!({
+            "path": ch_path,
+            "project_path": proj_path,
+            "only_missing_voices": true
+        }));
+        assert!(!filtered.is_error);
+        let filtered_val: Value = serde_json::from_str(&filtered.content[0].text).unwrap();
+        assert_eq!(filtered_val["voice_lines"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered_val["voice_lines"][0]["text"], "Noch offen");
     }
 }
