@@ -8,7 +8,8 @@ Zusätzlich verfügt VN Creator über einen integrierten **Model Context Protoco
 
 ## Features
 
-- **Editor:** Erstelle Kapitel, Dialoge, Charaktere (inkl. optionaler Rahmen-Bilder via `character_frame_image`, `expression` & `position`), Übergänge (`Fade`, `Instant`, `FadeToBlack`), Bildschirm-Effekte (`Shake`, `FlashWhite`, `FlashRed`), Variablen/Bedingungen, Entscheidungen und Folgekapitel — inkl. **Undo/Redo**, **Duplizieren**, **Live-Validierung** und **„▶ Ab dieser Aktion testen“**.
+- **Projekt-Studio (`project.json`):** Visuelle Verwaltung von Projekttitel, Kapitel-Liste (inkl. Scan & Direktstart in Editor/Player), Standard-Theme, Charakter-Registry (inkl. `name_color`, `voice_profile`, `default_sprite` & `expressions`) sowie **Bundle-Export**.
+- **Editor:** Erstelle Kapitel, Dialoge, Charaktere (inkl. optionaler Rahmen-Bilder via `character_frame_image`, `expression`, `position` & Schnellauswahl aus `project.json`), Übergänge (`Fade`, `Instant`, `FadeToBlack`), Bildschirm-Effekte (`Shake`, `FlashWhite`, `FlashRed`), Variablen/Bedingungen, Entscheidungen und Folgekapitel — inkl. **Undo/Redo**, **Duplizieren**, **Live-Validierung**, **Live-Story-Graph-Inspektor** und **„▶ Ab dieser Aktion testen“**.
 - **Player:** Spiele deine erstellten Kapitel ab, inkl. Text-Animationen, Szenenübergängen, Bildschirm-Effekten, **Multi-Charakter-Bühne (3+)** mit individuellen Fades, Audio (Musik, Voice, SFX), Variablen & bedingten Choices, **Quick-Save/Load (`F5`/`F9`) & 3 Save-Slots**, **Klick-zum-Weiterlesen**, **Auto-Read**, **Skip-Modus** sowie 16:9-Querformat und 9:16-Portrait/Hochformat.
 - **Settings:** Anpassbare Tastenkürzel und globale Lautstärke.
 - **Hilfe:** Integriertes Hilfesystem.
@@ -127,7 +128,8 @@ Oder direkt mit dem kompilierten Binary:
 
 - `src/models.rs`: Datenmodell (`Chapter`, `Action`, `Theme`, `SaveState`).
 - `src/player.rs`: GUI-Player mit Text-Animationen, Audio und Verzweigungen.
-- `src/editor.rs`: Visueller Kapitel-Editor mit Datei- und Audio-Browser.
+- `src/editor.rs`: Visueller Kapitel-Editor mit Datei-/Audio-Browser, Live-Validierung und Story-Graph-Inspektor.
+- `src/project_editor.rs`: Projekt-Studio UI für `project.json` (Kapitel-Liste, Charakter-Registry & Ausdrücke, Bundle-Export).
 - `src/mcp/`: Integrierter Model Context Protocol Server (`mod.rs`, `protocol.rs`, `tools.rs`, `validation.rs`).
 - `assets/`: Medienordner für Bilder (`pictures/backgrounds`, `pictures/characters`, `pictures/frames`) und Audio (`audio/music`, `audio/voices`, `audio/sfx`).
 

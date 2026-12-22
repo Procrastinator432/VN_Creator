@@ -2,10 +2,12 @@ mod models;
 mod settings;
 mod player;
 mod editor;
+mod project_editor;
 pub mod mcp;
 
 use player::VnPlayer;
 use editor::VnEditor;
+use project_editor::ProjectEditor;
 use settings::Settings;
 use models::{Chapter, ProjectManifest};
 use eframe::egui;
@@ -29,20 +31,32 @@ impl HelpState {
             selected_chapter: 0,
             chapters: vec![
                 HelpChapter {
-                    title: "1. Grundlagen (Spielen & Speichern)",
-                    content: "Willkommen im Visual Novel Studio!\n\nUm ein Spiel zu starten, klicke im Hauptmenü auf 'Spiel laden & starten' und wähle eine JSON-Datei (wie z.B. 'test_chapter.json').\nWährend des Lesens kannst du oben rechts auf 'Menü' klicken, um das Spiel zu pausieren, Einstellungen zu ändern oder deinen aktuellen Fortschritt in einem neuen Savegame abzuspeichern. Das Logbuch oben links lässt dich vergangene Dialoge nachlesen."
+                    title: "1. Grundlagen (Spielen, Auto/Skip & Save-Slots)",
+                    content: "Willkommen im Visual Novel Studio!\n\nUm ein Spiel zu starten, klicke im Hauptmenü auf 'Projekt starten' (falls eine project.json vorhanden ist) oder auf 'Spiel laden & starten' und wähle eine Kapitel-JSON (z.B. 'test_chapter.json').\n\nWährend des Lesens:\n- Klick auf den Dialogtext oder Leertaste/Enter überspringt die Tipp-Animation oder blättert weiter.\n- '🔄 Auto' liest Dialoge automatisch weiter; '⏩ Skip' springt schnell bis zur nächsten Entscheidung.\n- Über '📜 Log' kannst du vergangene Dialoge nachlesen.\n- F5 (Quick-Save) und F9 (Quick-Load) bzw. 3 Save-Slots im Pausenmenü (Escape) sichern deinen Fortschritt inkl. Story-Variablen."
                 },
                 HelpChapter {
-                    title: "2. Editor: Kapitel erstellen",
-                    content: "Mit 'Neuen Editor öffnen' kannst du eigene Geschichten schreiben.\nDu kannst oben einen Titel festlegen und unter 'Kapitel-Design' die Farben für die Textboxen anpassen.\nFüge über die Buttons Aktionen (wie Dialoge oder Bilder) zu deiner Zeitleiste hinzu. Über die ⬆/⬇ Pfeile (oder Tastenkürzel Strg+Pfeiltasten) kannst du Aktionen sortieren. Vergiss nicht, regelmäßig oben links zu speichern!"
+                    title: "2. Editor: Kapitel, Undo/Redo & Live-Check",
+                    content: "Mit 'Neuen Editor öffnen' erstellst oder bearbeitest du einzelne Kapitel.\n- Aktions-Karten (Dialog, Hintergrund, Charakter, Musik, Effekt, Variablen, Choice, Folgekapitel) lassen sich einklappen, verschieben (⬆/⬇), duplizieren (📋) oder löschen (❌).\n- Undo/Redo über die Buttons oben oder Strg+Z / Strg+Y (bis zu 50 Schritte).\n- Oben rechts zeigt der Live-Validator Fehler und Warnungen an; das Panel springt per Klick direkt zur betroffenen Aktion.\n- Über '🗺 Story-Graph' siehst du Labels, Verzweigungen, Enden und unerreichbare Aktionen live.\n- '▶ Kapitel testen' oder '▶' an einer Karte startet die Vorschau mit '⬅ Zurück zum Editor' ohne Datenverlust."
                 },
                 HelpChapter {
-                    title: "3. Medien (Bilder & Audio)",
-                    content: "Das Studio kopiert deine gewählten Dateien automatisch in den Ordner 'assets'.\n- Hintergrundbilder (16:9 empfohlen) und Charaktere (mit transparentem Hintergrund) können via 'Wahl' Button eingefügt werden.\n- Audio-Dateien (MP3, WAV, OGG) können für Musik (Dauerschleife), SFX (einmalig) oder Voice (pro Textbox) genutzt werden.\nDie Text-Geschwindigkeit richtet sich automatisch nach der Länge der Voice-Datei."
+                    title: "3. Projekt-Studio & Charakter-Ausdrücke",
+                    content: "Im '🗂 Projekt-Studio' verwaltest du das zentrale Projekt-Manifest ('project.json'):\n- Tab 'Projekt & Kapitel': Projekttitel, Beschreibung, Startkapitel, Kapitel-Liste (inkl. Ordner-Scan, Sortierung und Direktstart in Player/Editor) sowie Standard-Theme.\n- Tab 'Charaktere': Charakter-Registry mit ID, Anzeigename, Namensfarbe, Voice-Profil (TTS/KI), Standard-Sprite und benannten Ausdrücken (z.B. 'happy', 'angry').\n- Im Kapitel-Editor kannst du bei 'ShowCharacter' direkt aus diesen Charakteren und Ausdrucks-Vorlagen wählen.\n- Tab 'Bundle-Export': Packt Startkapitel, erreichbare Folgekapitel, optional project.json, referenzierte Assets und optional die Executable in einen Export-Ordner."
                 },
                 HelpChapter {
-                    title: "4. Entscheidungen & Branching",
-                    content: "Um deine Story nicht-linear zu machen, nutze Labels, Jumps und Choices.\n- Label: Setzt eine unsichtbare Markierung (z.B. 'ende_gut').\n- Jump: Springt sofort und unsichtbar zu einem bestimmten Label.\n- Choice: Stellt dem Spieler eine Frage und zeigt Buttons für Antworten. Jede Antwort hat ein 'Ziel-Label', zu dem gesprungen wird, sobald der Spieler sie anklickt."
+                    title: "4. Medien, Übergänge & Effekte",
+                    content: "Das Studio kopiert gewählte Dateien beim Speichern automatisch in passende Unterordner von 'assets/':\n- Bilder: pictures/backgrounds, pictures/characters, pictures/frames (PNG, JPG, WebP, GIF, BMP, ICO, TIFF, TGA).\n- Audio: audio/music (Schleife), audio/sfx (einmalig), audio/voices (MP3, WAV, OGG).\n\nDarstellung & Effekte:\n- Hintergründe unterstützen Übergänge: Crossfade, Sofort und Über Schwarz.\n- Charaktere können auf Links, Mitte oder Rechts platziert werden (Multi-Charakter-Bühne) und blenden individuell ein.\n- '✨ Bildschirm-Effekt' bietet Shake, Weißer Blitz und Roter Blitz mit konfigurierbarer Dauer.\n- Über das Seitenverhältnis (16:9 Landscape, 9:16 Portrait, Auto) passt sich der Player auch für Mobile/Webtoon-Layouts an."
+                },
+                HelpChapter {
+                    title: "5. Entscheidungen, Variablen & Branching",
+                    content: "Für nicht-lineare Geschichten kombinierst du Labels, Sprünge, Entscheidungen und Variablen:\n- Label: Setzt eine Sprungmarke (z.B. 'ende_gut').\n- Jump: Springt direkt zu einem Label.\n- Choice: Zeigt Antwort-Buttons mit Ziel-Label und optionaler Bedingung.\n- SetVar / AddVar: Setzt oder verändert Variablen (Bool, Int, Text).\n- JumpIf: Springt nur bei erfüllter Bedingung (==, !=, >, >=, <, <=); sonst läuft das Kapitel darunter weiter.\n- LoadChapter: Wechselt nahtlos ins nächste Kapitel — alle Story-Variablen bleiben dabei und in Savegames erhalten."
+                },
+                HelpChapter {
+                    title: "6. KI-Workflow & MCP-Server",
+                    content: "VN Creator besitzt einen integrierten Model Context Protocol (MCP) Server über stdio:\n  VN_Creator --mcp\n\nDamit können KI-Assistenten (z.B. Claude Desktop, Cursor, Antigravity) über 20 spezialisierte Tools Kapitel lesen, erstellen, gezielt bearbeiten (update_action, delete_actions, replace_actions), validieren, Story-Graphen prüfen, project.json/Charaktere pflegen, Assets importieren, Voicelines gesammelt binden (bind_voice_lines), Bundles exportieren und den Player/Editor starten.\n\nZusätzlich stehen Resources (vn://chapter/..., vn://project/project.json) und 3 Prompts (create_vn_scene, review_and_fix_chapter, produce_voiced_chapter) bereit."
+                },
+                HelpChapter {
+                    title: "7. Tastenkürzel & CLI-Startoptionen",
+                    content: "Standard-Tastenkürzel (in den Einstellungen anpassbar):\n- Lesen/Weiter: Leertaste / Enter | Pause-Menü: Escape\n- Quick-Save / Quick-Load: F5 / F9\n- Editor Speichern: Strg+S | Undo / Redo: Strg+Z / Strg+Y\n- Editor Auswahl/Sortierung: Pfeiltasten / Strg+Pfeiltasten | Löschen: Entf\n(Beim Tippen in Textfeldern werden Einzel-Tasten-Shortcuts automatisch blockiert.)\n\nCLI-Startoptionen:\n- VN_Creator --player <pfad.json> (oder direkt <pfad.json>)\n- VN_Creator --editor [pfad.json]\n- VN_Creator --portrait / -v (startet im 9:16 Hochformat)\n- VN_Creator --mcp (startet den MCP-Server über stdio)\n- VN_Creator --help / -h"
                 },
             ],
         }
@@ -54,6 +68,7 @@ enum AppState {
     MainMenu,
     Playing(Box<VnPlayer>),
     Editing(Box<VnEditor>),
+    ProjectStudio(Box<ProjectEditor>),
     SettingsMenu,
     HelpMenu(HelpState),
 }
@@ -84,6 +99,28 @@ impl VisualNovelApp {
 
 // HIER ist unsere echte Haupt-App!
 impl VisualNovelApp {
+    fn load_chapter_file(&mut self, path: &str) -> Option<Chapter> {
+        match std::fs::read_to_string(path) {
+            Ok(json_string) => match serde_json::from_str::<Chapter>(&json_string) {
+                Ok(chapter) => Some(chapter),
+                Err(err) => {
+                    self.error_message = Some(format!(
+                        "Fehler beim Parsen der Datei '{}':\n\n{}",
+                        path, err
+                    ));
+                    None
+                }
+            },
+            Err(err) => {
+                self.error_message = Some(format!(
+                    "Konnte Datei '{}' nicht öffnen:\n\n{}",
+                    path, err
+                ));
+                None
+            }
+        }
+    }
+
     fn render_ui(&mut self, ui: &mut egui::Ui) {
 
         let mut go_back = false;
@@ -104,8 +141,10 @@ impl VisualNovelApp {
 
                     if ui.button("⬅ Zurück zum Hauptmenü").clicked() {
 
-                        // Wenn wir im Editor sind mit ungespeicherten Änderungen UND die Warnung nicht blockiert ist: Popup zeigen!
-                        if matches!(&self.state, AppState::Editing(ed) if ed.is_dirty()) && !self.skip_exit_warning {
+                        // Wenn wir im Editor oder Projekt-Studio sind mit ungespeicherten Änderungen UND die Warnung nicht blockiert ist: Popup zeigen!
+                        let is_dirty = matches!(&self.state, AppState::Editing(ed) if ed.is_dirty())
+                            || matches!(&self.state, AppState::ProjectStudio(pe) if pe.is_dirty());
+                        if is_dirty && !self.skip_exit_warning {
                             self.show_exit_warning = true;
                         } else {
                             // Wenn wir im Spiel sind, nichts geändert wurde oder die Warnung übersprungen wird: Direkt zurück!
@@ -198,6 +237,9 @@ impl VisualNovelApp {
         // --- HAUPTBEREICH ANZEIGEN ---
         // FIX 3: Auch hier 'show_inside(ui, ...)'!
         let mut play_from_editor_idx: Option<usize> = None;
+        let mut pending_project_sync: Option<ProjectManifest> = None;
+        let mut pending_project_play: Option<String> = None;
+        let mut pending_project_edit: Option<String> = None;
         egui::CentralPanel::default().show_inside(ui, |ui| {
 
             match &mut self.state {
@@ -216,17 +258,17 @@ impl VisualNovelApp {
 
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(60.0);
+                            ui.add_space(28.0);
                             ui.heading(egui::RichText::new("📖 Visual Novel Studio").size(48.0).color(egui::Color32::from_rgb(120, 190, 255)));
                             ui.add_space(10.0);
                             ui.label(egui::RichText::new("Erschaffe und erlebe interaktive Geschichten").size(24.0).italics().color(egui::Color32::GRAY));
-                            ui.add_space(60.0);
+                            ui.add_space(28.0);
 
                             if let Some(proj) = &self.project
                                 && let Some(start_ch) = proj.start_chapter.as_deref().filter(|s| !s.trim().is_empty())
                             {
                                 let label = format!("📚 Projekt starten: {}", proj.title);
-                                if ui.add_sized([300.0, 60.0], egui::Button::new(egui::RichText::new(label).size(20.0))).clicked() {
+                                if ui.add_sized([300.0, 52.0], egui::Button::new(egui::RichText::new(label).size(20.0))).clicked() {
                                     match std::fs::read_to_string(start_ch) {
                                         Ok(json_string) => match serde_json::from_str::<Chapter>(&json_string) {
                                             Ok(chapter) => {
@@ -245,10 +287,10 @@ impl VisualNovelApp {
                                         }
                                     }
                                 }
-                                ui.add_space(20.0);
+                                ui.add_space(14.0);
                             }
 
-                            if (ui.add_sized([300.0, 60.0], egui::Button::new(egui::RichText::new("▶ Spiel laden & starten").size(20.0))).clicked() || start_pressed)
+                            if (ui.add_sized([300.0, 52.0], egui::Button::new(egui::RichText::new("▶ Spiel laden & starten").size(20.0))).clicked() || start_pressed)
                                 && let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
                                     match std::fs::read_to_string(&path) {
                                         Ok(json_string) => match serde_json::from_str::<Chapter>(&json_string) {
@@ -269,21 +311,27 @@ impl VisualNovelApp {
                                     }
                                 }
 
-                            ui.add_space(20.0);
+                            ui.add_space(14.0);
 
-                            if ui.add_sized([300.0, 60.0], egui::Button::new(egui::RichText::new("✏ Neuen Editor öffnen").size(20.0))).clicked() || editor_pressed {
+                            if ui.add_sized([300.0, 52.0], egui::Button::new(egui::RichText::new("✏ Neuen Editor öffnen").size(20.0))).clicked() || editor_pressed {
                                 self.state = AppState::Editing(Box::new(VnEditor::new()));
                             }
 
-                            ui.add_space(20.0);
+                            ui.add_space(14.0);
 
-                            if ui.add_sized([300.0, 60.0], egui::Button::new(egui::RichText::new("⚙ Einstellungen").size(20.0))).clicked() || settings_pressed {
+                            if ui.add_sized([300.0, 52.0], egui::Button::new(egui::RichText::new("🗂 Projekt-Studio").size(20.0))).clicked() {
+                                self.state = AppState::ProjectStudio(Box::new(ProjectEditor::new(self.project.clone())));
+                            }
+
+                            ui.add_space(14.0);
+
+                            if ui.add_sized([300.0, 52.0], egui::Button::new(egui::RichText::new("⚙ Einstellungen").size(20.0))).clicked() || settings_pressed {
                                 self.state = AppState::SettingsMenu;
                             }
 
-                            ui.add_space(20.0);
+                            ui.add_space(14.0);
 
-                            if ui.add_sized([300.0, 60.0], egui::Button::new(egui::RichText::new("❓ Hilfe & Anleitung").size(20.0))).clicked() || help_pressed {
+                            if ui.add_sized([300.0, 52.0], egui::Button::new(egui::RichText::new("❓ Hilfe & Anleitung").size(20.0))).clicked() || help_pressed {
                                 self.state = AppState::HelpMenu(HelpState::new());
                             }
 
@@ -300,6 +348,14 @@ impl VisualNovelApp {
                 AppState::Editing(editor) => {
                     editor.ui(ui, &self.settings, self.project.as_ref());
                     play_from_editor_idx = editor.pending_play_from.take();
+                }
+
+                // 4. PROJEKT-STUDIO (ProjectEditor)
+                AppState::ProjectStudio(pe) => {
+                    pe.ui(ui);
+                    pending_project_sync = pe.pending_project_sync.take();
+                    pending_project_play = pe.pending_play_chapter.take();
+                    pending_project_edit = pe.pending_edit_chapter.take();
                 }
 
                 AppState::SettingsMenu => {
@@ -390,6 +446,23 @@ impl VisualNovelApp {
                 }
             }
         });
+
+        if let Some(proj) = pending_project_sync {
+            self.project = Some(proj);
+        }
+        if let Some(ch_path) = pending_project_play
+            && let Some(chapter) = self.load_chapter_file(&ch_path)
+        {
+            self.state = AppState::Playing(Box::new(VnPlayer::new_with_project(
+                chapter,
+                &self.settings,
+                self.project.clone(),
+            )));
+        } else if let Some(ch_path) = pending_project_edit
+            && let Some(chapter) = self.load_chapter_file(&ch_path)
+        {
+            self.state = AppState::Editing(Box::new(VnEditor::with_chapter(chapter)));
+        }
 
         if let Some(start_idx) = play_from_editor_idx
             && let AppState::Editing(editor) = std::mem::replace(&mut self.state, AppState::MainMenu)
@@ -630,7 +703,7 @@ mod tests {
     #[test]
     fn test_help_state_has_chapters() {
         let help = HelpState::new();
-        assert_eq!(help.chapters.len(), 4);
+        assert_eq!(help.chapters.len(), 7);
         for ch in &help.chapters {
             assert!(!ch.title.is_empty());
             assert!(!ch.content.is_empty());
@@ -715,5 +788,39 @@ mod tests {
             AppState::Editing(ed) => assert_eq!(ed.chapter.actions.len(), 1),
             _ => panic!("Expected return to AppState::Editing with unsaved dialog preserved"),
         }
+    }
+
+    #[test]
+    fn test_ui_main_app_project_studio_navigation_and_dirty_warning() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = VisualNovelApp::new(AppState::MainMenu);
+        app.project = None;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_ui_state(
+                |ui, a: &mut VisualNovelApp| {
+                    a.render_ui(ui);
+                },
+                app,
+            );
+        harness.step();
+
+        harness.get_by_label("🗂 Projekt-Studio").click();
+        harness.run_steps(2);
+        assert!(matches!(harness.state().state, AppState::ProjectStudio(_)));
+
+        harness.get_by_label("🧑 Charaktere").click();
+        harness.run_steps(2);
+        harness.get_by_label("➕ Charakter hinzufügen").click();
+        harness.run_steps(2);
+
+        harness.get_by_label("⬅ Zurück zum Hauptmenü").click();
+        harness.run_steps(4);
+        assert!(harness.state().show_exit_warning);
+
+        harness.get_by_label("✅ Ja, verlassen").click();
+        harness.run_steps(2);
+        assert!(matches!(harness.state().state, AppState::MainMenu));
     }
 }

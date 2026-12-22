@@ -1,5 +1,7 @@
 use eframe::egui;
-use crate::mcp::validation::{validate_chapter_data_with_project, ValidationResult};
+use crate::mcp::validation::{
+    analyze_story_graph, validate_chapter_data_with_project, StoryGraphAnalysis, ValidationResult,
+};
 use crate::models::{Chapter, Action, Theme, ChoiceOption, AspectRatio, CompareOp, Condition, ProjectManifest, VarValue, CharacterPosition, ScreenEffectKind, TransitionEffect};
 use crate::settings::Settings;
 use std::path::PathBuf;
@@ -16,7 +18,9 @@ pub struct VnEditor {
     redo_stack: Vec<Chapter>,
     cached_validation_chapter: Option<Chapter>,
     cached_validation: Option<ValidationResult>,
+    cached_graph: Option<StoryGraphAnalysis>,
     show_validation_panel: bool,
+    show_story_graph: bool,
     pub pending_play_from: Option<usize>,
     pub collapsed_states: Vec<bool>,
     pub selected_action: Option<usize>,
@@ -50,7 +54,9 @@ impl VnEditor {
             redo_stack: Vec::new(),
             cached_validation_chapter: None,
             cached_validation: None,
+            cached_graph: None,
             show_validation_panel: false,
+            show_story_graph: false,
             pending_play_from: None,
             collapsed_states: vec![],
             selected_action: None,
@@ -128,8 +134,10 @@ impl VnEditor {
                 Some(std::path::Path::new(".")),
                 project,
             );
+            let graph = analyze_story_graph(&self.chapter);
             self.cached_validation_chapter = Some(self.chapter.clone());
             self.cached_validation = Some(result);
+            self.cached_graph = Some(graph);
         }
     }
 
@@ -194,7 +202,7 @@ impl VnEditor {
         Self::edit_var_value(ui, (id_salt, "val"), &mut cond.value);
     }
 
-    fn color_edit(ui: &mut egui::Ui, label: &str, color_opt: &mut Option<[u8; 4]>) {
+    pub(crate) fn color_edit(ui: &mut egui::Ui, label: &str, color_opt: &mut Option<[u8; 4]>) {
         ui.horizontal(|ui| {
             ui.label(label);
             let array = color_opt.unwrap_or([200, 200, 200, 255]);
@@ -218,7 +226,7 @@ impl VnEditor {
         });
     }
 
-    fn pick_asset_path(default_folder: &str) -> Option<String> {
+    pub(crate) fn pick_asset_path(default_folder: &str) -> Option<String> {
         let start_dir = PathBuf::from(default_folder);
         let mut dialog = rfd::FileDialog::new();
 
@@ -272,7 +280,7 @@ impl VnEditor {
         }
     }
 
-    fn optional_path_edit_with_browser(ui: &mut egui::Ui, label: &str, value: &mut Option<String>, default_folder: &str) {
+    pub(crate) fn optional_path_edit_with_browser(ui: &mut egui::Ui, label: &str, value: &mut Option<String>, default_folder: &str) {
         let mut current_text = value.clone().unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(label);
@@ -368,7 +376,7 @@ impl VnEditor {
         *value = if current_text.trim().is_empty() { None } else { Some(current_text) };
     }
 
-    fn process_asset_path(original_path: &mut String, target_folder: &str) {
+    pub(crate) fn process_asset_path(original_path: &mut String, target_folder: &str) {
         if original_path.trim().is_empty() { return; }
         let path = std::path::Path::new(original_path.as_str());
         if original_path.starts_with("assets/") || original_path.starts_with("assets\\") { return; }
@@ -413,7 +421,7 @@ impl VnEditor {
         }
     }
 
-    fn process_optional_asset_path(original_path: &mut Option<String>, target_folder: &str) {
+    pub(crate) fn process_optional_asset_path(original_path: &mut Option<String>, target_folder: &str) {
         if let Some(path_str) = original_path {
             let mut temp = path_str.clone();
             Self::process_asset_path(&mut temp, target_folder);
@@ -488,7 +496,9 @@ impl VnEditor {
             redo_stack,
             cached_validation_chapter,
             cached_validation,
+            cached_graph,
             show_validation_panel,
+            show_story_graph,
             pending_play_from,
             collapsed_states,
             selected_action,
@@ -642,6 +652,19 @@ impl VnEditor {
                     if ui.selectable_label(*show_validation_panel, val_label).clicked() {
                         *show_validation_panel = !*show_validation_panel;
                     }
+                    let unreachable_count = cached_graph
+                        .as_ref()
+                        .map(|g| g.unreachable_action_indices.len())
+                        .unwrap_or(0);
+                    let graph_label = if unreachable_count == 0 {
+                        egui::RichText::new("🗺 Story-Graph")
+                    } else {
+                        egui::RichText::new(format!("🗺 Story-Graph (⚠ {})", unreachable_count))
+                            .color(egui::Color32::YELLOW)
+                    };
+                    if ui.selectable_label(*show_story_graph, graph_label).clicked() {
+                        *show_story_graph = !*show_story_graph;
+                    }
                 });
             });
         });
@@ -686,6 +709,123 @@ impl VnEditor {
                                     }
                                 }
                             });
+                        }
+                    });
+                ui.add_space(8.0);
+            }
+
+            if *show_story_graph
+                && let Some(graph) = cached_graph.as_ref()
+            {
+                egui::Frame::default()
+                    .fill(egui::Color32::from_rgb(24, 28, 38))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 110, 150)))
+                    .corner_radius(6.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        let reach_text = if graph.unreachable_action_indices.is_empty() {
+                            "Alles erreichbar".to_string()
+                        } else {
+                            format!("{} unerreichbar", graph.unreachable_action_indices.len())
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Story-Graph: {} Labels · {} Knoten · {} Enden · {}",
+                                graph.labels.len(),
+                                graph.nodes.len(),
+                                graph.endings.len(),
+                                reach_text
+                            ))
+                            .strong(),
+                        );
+
+                        let mut jump_to_action: Option<usize> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("story_graph_scroll")
+                            .max_height(200.0)
+                            .show(ui, |ui| {
+                                if graph.nodes.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Keine Labels, Sprünge oder Entscheidungen vorhanden (linearer Ablauf).",
+                                        )
+                                        .italics()
+                                        .color(egui::Color32::GRAY),
+                                    );
+                                } else {
+                                    for node in &graph.nodes {
+                                        let kind_icon = match node.kind.as_str() {
+                                            "label" => "🏷",
+                                            "jump" => "↪",
+                                            "jump_if" => "🔀",
+                                            "choice" => "❓",
+                                            "load_chapter" => "📖",
+                                            _ => "•",
+                                        };
+                                        let label = format!("#{} {} {}", node.action_index, kind_icon, node.summary);
+                                        if ui
+                                            .selectable_label(*selected_action == Some(node.action_index), label)
+                                            .clicked()
+                                        {
+                                            jump_to_action = Some(node.action_index);
+                                        }
+                                        for edge in &node.outgoing_targets {
+                                            let edge_text = match (edge.target_index, &edge.label, &edge.condition_text) {
+                                                (Some(t), Some(l), Some(c)) => format!("    ──▶ #{} ({} | {})", t, l, c),
+                                                (Some(t), Some(l), None) => format!("    ──▶ #{} ({})", t, l),
+                                                (Some(t), None, Some(c)) => format!("    ──▶ #{} ({})", t, c),
+                                                (Some(t), None, None) => format!("    ──▶ #{}", t),
+                                                (None, Some(l), _) => format!("    ❌ Fehlendes Ziel '{}'", l),
+                                                (None, None, _) => "    ❌ Fehlendes Ziel".to_string(),
+                                            };
+                                            let color = if edge.target_index.is_some() {
+                                                egui::Color32::LIGHT_GRAY
+                                            } else {
+                                                egui::Color32::LIGHT_RED
+                                            };
+                                            ui.label(egui::RichText::new(edge_text).color(color).small());
+                                        }
+                                    }
+                                }
+
+                                if !graph.unreachable_action_indices.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("⚠ Unerreichbare Aktionen:")
+                                                .color(egui::Color32::YELLOW)
+                                                .strong(),
+                                        );
+                                        for &idx in &graph.unreachable_action_indices {
+                                            if ui.button(format!("#{}", idx)).clicked() {
+                                                jump_to_action = Some(idx);
+                                            }
+                                        }
+                                    });
+                                }
+
+                                if !graph.endings.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.label(egui::RichText::new("🏁 Enden:").strong());
+                                    for end in &graph.endings {
+                                        let end_label = format!("#{} — {}", end.action_index, end.description);
+                                        if ui
+                                            .selectable_label(*selected_action == Some(end.action_index), end_label)
+                                            .clicked()
+                                        {
+                                            jump_to_action = Some(end.action_index);
+                                        }
+                                    }
+                                }
+                            });
+
+                        if let Some(idx) = jump_to_action
+                            && idx < chapter.actions.len()
+                        {
+                            *selected_action = Some(idx);
+                            if idx < collapsed_states.len() {
+                                collapsed_states[idx] = false;
+                            }
                         }
                     });
                 ui.add_space(8.0);
@@ -922,6 +1062,21 @@ impl VnEditor {
                                             ui.horizontal(|ui| {
                                                 ui.label("ID:");
                                                 ui.text_edit_singleline(character_id);
+                                                if let Some(proj) = project
+                                                    && !proj.characters.is_empty()
+                                                {
+                                                    egui::ComboBox::from_id_salt(format!("char_proj_pick_{}", index))
+                                                        .selected_text("Aus Projekt...")
+                                                        .width(120.0)
+                                                        .show_ui(ui, |ui| {
+                                                            for c in &proj.characters {
+                                                                let item = format!("{} ({})", c.display_name, c.id);
+                                                                if ui.selectable_label(*character_id == c.id, item).clicked() {
+                                                                    *character_id = c.id.clone();
+                                                                }
+                                                            }
+                                                        });
+                                                }
                                                 ui.label("Position:");
                                                 let pos_label = position.map(|p| p.as_str()).unwrap_or("Auto");
                                                 egui::ComboBox::from_id_salt(format!("char_pos_{}", index))
@@ -938,7 +1093,38 @@ impl VnEditor {
                                                         }
                                                     });
                                             });
-                                            Self::optional_text_edit(ui, "Ausdruck:", expression);
+                                            let expr_keys: Vec<String> = project
+                                                .and_then(|p| p.find_character(character_id))
+                                                .map(|prof| prof.expressions.keys().cloned().collect())
+                                                .unwrap_or_default();
+                                            if expr_keys.is_empty() {
+                                                Self::optional_text_edit(ui, "Ausdruck:", expression);
+                                            } else {
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Ausdruck:");
+                                                    let mut current_text = expression.clone().unwrap_or_default();
+                                                    if ui.text_edit_singleline(&mut current_text).changed() {
+                                                        *expression = if current_text.trim().is_empty() {
+                                                            None
+                                                        } else {
+                                                            Some(current_text)
+                                                        };
+                                                    }
+                                                    egui::ComboBox::from_id_salt(format!("char_expr_pick_{}", index))
+                                                        .selected_text("Vorlage...")
+                                                        .width(100.0)
+                                                        .show_ui(ui, |ui| {
+                                                            for key in &expr_keys {
+                                                                if ui
+                                                                    .selectable_label(expression.as_deref() == Some(key.as_str()), key)
+                                                                    .clicked()
+                                                                {
+                                                                    *expression = Some(key.clone());
+                                                                }
+                                                            }
+                                                        });
+                                                });
+                                            }
                                             Self::path_edit_with_browser(ui, "Pfad:", image_path, "assets/pictures/characters");
                                         }
                                         Action::HideCharacter { character_id } => {
@@ -1350,5 +1536,47 @@ mod tests {
         harness.step();
 
         assert_eq!(harness.state().chapter.actions.len(), 1);
+    }
+
+    #[test]
+    fn test_ui_editor_story_graph_panel_shows_nodes_unreachable_and_selects_action() {
+        use egui_kittest::kittest::Queryable;
+
+        let chapter = Chapter {
+            title: "GraphUI".to_string(),
+            theme: None,
+            actions: vec![
+                Action::Jump {
+                    target_label: "end".to_string(),
+                },
+                Action::Dialogue {
+                    speaker_name: None,
+                    text: "Nie erreicht".to_string(),
+                    audio_path: None,
+                },
+                Action::Label {
+                    name: "end".to_string(),
+                },
+                Action::Dialogue {
+                    speaker_name: None,
+                    text: "Ende".to_string(),
+                    audio_path: None,
+                },
+            ],
+        };
+        let mut editor = VnEditor::with_chapter(chapter);
+        editor.collapsed_states = vec![true; 4];
+        let mut harness = make_editor_harness(editor);
+        harness.run_steps(2);
+
+        harness.get_by_label("🗺 Story-Graph (⚠ 1)").click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label_contains("Unerreichbare Aktionen").is_some());
+        assert!(harness.query_by_label("#1").is_some());
+
+        harness.get_by_label("#1").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().selected_action, Some(1));
+        assert!(!harness.state().collapsed_states[1]);
     }
 }

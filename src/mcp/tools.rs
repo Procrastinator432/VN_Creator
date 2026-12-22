@@ -1,11 +1,14 @@
 use crate::mcp::protocol::{CallToolResult, ToolDefinition};
 use crate::mcp::resolve_workspace_path;
-use crate::mcp::validation::validate_chapter_data_with_project;
+use crate::mcp::validation::{
+    analyze_story_graph, validate_chapter_data_with_project, StoryEnding, StoryLabelEntry,
+    StoryNode,
+};
 use crate::models::{Action, Chapter, CharacterProfile, ProjectManifest, Theme};
 use crate::settings::Settings;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1455,34 +1458,6 @@ fn tool_replace_actions(args: &Value) -> CallToolResult {
 }
 
 #[derive(Serialize)]
-struct StoryLabelEntry {
-    name: String,
-    action_index: usize,
-}
-
-#[derive(Serialize)]
-struct StoryEdge {
-    label: Option<String>,
-    target_index: Option<usize>,
-    condition_text: Option<String>,
-}
-
-#[derive(Serialize)]
-struct StoryNode {
-    kind: String,
-    action_index: usize,
-    summary: String,
-    outgoing_targets: Vec<StoryEdge>,
-}
-
-#[derive(Serialize)]
-struct StoryEnding {
-    action_index: usize,
-    kind: String,
-    description: String,
-}
-
-#[derive(Serialize)]
 struct StoryGraph {
     title: String,
     total_actions: usize,
@@ -1503,179 +1478,14 @@ fn tool_get_story_graph(args: &Value) -> CallToolResult {
         Err(e) => return e,
     };
 
-    let mut label_map: HashMap<String, usize> = HashMap::new();
-    let mut labels = Vec::new();
-    for (idx, action) in chapter.actions.iter().enumerate() {
-        if let Action::Label { name } = action {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() && !label_map.contains_key(trimmed) {
-                label_map.insert(trimmed.to_string(), idx);
-                labels.push(StoryLabelEntry {
-                    name: trimmed.to_string(),
-                    action_index: idx,
-                });
-            }
-        }
-    }
-
-    let mut nodes = Vec::new();
-    for (idx, action) in chapter.actions.iter().enumerate() {
-        match action {
-            Action::Label { name } => nodes.push(StoryNode {
-                kind: "label".to_string(),
-                action_index: idx,
-                summary: format!("Label '{}'", name),
-                outgoing_targets: if idx + 1 < chapter.actions.len() {
-                    vec![StoryEdge {
-                        label: None,
-                        target_index: Some(idx + 1),
-                        condition_text: None,
-                    }]
-                } else {
-                    vec![]
-                },
-            }),
-            Action::Jump { target_label } => nodes.push(StoryNode {
-                kind: "jump".to_string(),
-                action_index: idx,
-                summary: format!("Jump -> '{}'", target_label),
-                outgoing_targets: vec![StoryEdge {
-                    label: Some(target_label.clone()),
-                    target_index: label_map.get(target_label.trim()).copied(),
-                    condition_text: None,
-                }],
-            }),
-            Action::Choice { question, options } => nodes.push(StoryNode {
-                kind: "choice".to_string(),
-                action_index: idx,
-                summary: format!("Choice: \"{}\"", question),
-                outgoing_targets: options
-                    .iter()
-                    .map(|opt| StoryEdge {
-                        label: Some(opt.target_label.clone()),
-                        target_index: label_map.get(opt.target_label.trim()).copied(),
-                        condition_text: Some(opt.text.clone()),
-                    })
-                    .collect(),
-            }),
-            Action::LoadChapter { chapter_path } => nodes.push(StoryNode {
-                kind: "load_chapter".to_string(),
-                action_index: idx,
-                summary: format!("LoadChapter '{}'", chapter_path),
-                outgoing_targets: vec![],
-            }),
-            Action::JumpIf { condition, target_label } => {
-                let mut outgoing = vec![StoryEdge {
-                    label: Some(target_label.clone()),
-                    target_index: label_map.get(target_label.trim()).copied(),
-                    condition_text: Some(format!(
-                        "{} {} {:?}",
-                        condition.var,
-                        condition.op.as_str(),
-                        condition.value
-                    )),
-                }];
-                if idx + 1 < chapter.actions.len() {
-                    outgoing.push(StoryEdge {
-                        label: None,
-                        target_index: Some(idx + 1),
-                        condition_text: Some("else".to_string()),
-                    });
-                }
-                nodes.push(StoryNode {
-                    kind: "jump_if".to_string(),
-                    action_index: idx,
-                    summary: format!(
-                        "JumpIf {} {} {:?} -> '{}'",
-                        condition.var,
-                        condition.op.as_str(),
-                        condition.value,
-                        target_label
-                    ),
-                    outgoing_targets: outgoing,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    // Exact reachability BFS from action index 0
-    let mut reachable = HashSet::new();
-    let mut queue = VecDeque::new();
-    if !chapter.actions.is_empty() {
-        queue.push_back(0usize);
-    }
-    while let Some(idx) = queue.pop_front() {
-        if idx >= chapter.actions.len() || !reachable.insert(idx) {
-            continue;
-        }
-        match &chapter.actions[idx] {
-            Action::Jump { target_label } => {
-                if let Some(&target_idx) = label_map.get(target_label.trim()) {
-                    queue.push_back(target_idx);
-                }
-            }
-            Action::JumpIf { target_label, .. } => {
-                if let Some(&target_idx) = label_map.get(target_label.trim()) {
-                    queue.push_back(target_idx);
-                }
-                if idx + 1 < chapter.actions.len() {
-                    queue.push_back(idx + 1);
-                }
-            }
-            Action::Choice { options, .. } => {
-                for opt in options {
-                    if let Some(&target_idx) = label_map.get(opt.target_label.trim()) {
-                        queue.push_back(target_idx);
-                    }
-                }
-            }
-            Action::LoadChapter { .. } => {}
-            _ => {
-                if idx + 1 < chapter.actions.len() {
-                    queue.push_back(idx + 1);
-                }
-            }
-        }
-    }
-
-    let unreachable_action_indices: Vec<usize> = (0..chapter.actions.len())
-        .filter(|i| !reachable.contains(i))
-        .collect();
-
-    let mut endings = Vec::new();
-    for (idx, action) in chapter.actions.iter().enumerate() {
-        if !reachable.contains(&idx) {
-            continue;
-        }
-        match action {
-            Action::LoadChapter { chapter_path } => endings.push(StoryEnding {
-                action_index: idx,
-                kind: "load_chapter".to_string(),
-                description: format!("Übergang zu Folgekapitel '{}'", chapter_path),
-            }),
-            Action::Choice { options, .. } if options.is_empty() => endings.push(StoryEnding {
-                action_index: idx,
-                kind: "dead_end_choice".to_string(),
-                description: "Choice ohne auswählbare Optionen".to_string(),
-            }),
-            Action::Jump { .. } | Action::Choice { .. } => {}
-            _ if idx + 1 == chapter.actions.len() => endings.push(StoryEnding {
-                action_index: idx,
-                kind: "chapter_end".to_string(),
-                description: "Ende des Kapitels".to_string(),
-            }),
-            _ => {}
-        }
-    }
-
+    let analysis = analyze_story_graph(&chapter);
     let graph = StoryGraph {
-        title: chapter.title.clone(),
-        total_actions: chapter.actions.len(),
-        labels,
-        nodes,
-        unreachable_action_indices,
-        endings,
+        title: analysis.title,
+        total_actions: analysis.total_actions,
+        labels: analysis.labels,
+        nodes: analysis.nodes,
+        unreachable_action_indices: analysis.unreachable_action_indices,
+        endings: analysis.endings,
         validation_summary: quick_validation_summary(&chapter),
     };
     CallToolResult::json(&graph)
@@ -2046,66 +1856,62 @@ fn copy_rel_file(src: &Path, root: &Path, output_dir: &Path) -> Result<(String, 
     Ok((rel.to_string_lossy().replace('\\', "/"), bytes))
 }
 
-fn tool_export_bundle(args: &Value) -> CallToolResult {
-    let output_dir_str = match args.get("output_dir").and_then(|v| v.as_str()) {
-        Some(p) if !p.trim().is_empty() => p,
-        _ => return CallToolResult::error("Fehlender Parameter: 'output_dir'"),
-    };
-    let project_path_str = args
-        .get("project_path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("project.json");
-    let include_project = args.get("include_project").and_then(|v| v.as_bool()).unwrap_or(true);
-    let include_executable = args.get("include_executable").and_then(|v| v.as_bool()).unwrap_or(false);
+#[derive(Debug, Clone)]
+pub struct BundleExportOptions {
+    pub output_dir: String,
+    pub entry_chapter: Option<String>,
+    pub project_path: String,
+    pub include_project: bool,
+    pub include_executable: bool,
+}
 
-    let root_clean = match resolve_workspace_path(".") {
-        Ok(p) => p,
-        Err(e) => return CallToolResult::error(e),
-    };
-    let output_dir = match resolve_workspace_path(output_dir_str) {
-        Ok(p) => p,
-        Err(e) => return CallToolResult::error(e),
-    };
-    if output_dir == root_clean {
-        return CallToolResult::error("Export direkt in das Projekt-Root-Verzeichnis ist nicht erlaubt.");
+#[derive(Debug, Clone, Serialize)]
+pub struct BundleExportReport {
+    pub output_dir: String,
+    pub entry_chapter: String,
+    pub chapters_copied: Vec<String>,
+    pub assets_copied: Vec<String>,
+    pub missing_assets: Vec<String>,
+    pub executable_copied: bool,
+    pub total_bytes: u64,
+}
+
+pub fn export_bundle(opts: &BundleExportOptions) -> Result<BundleExportReport, String> {
+    if opts.output_dir.trim().is_empty() {
+        return Err("Fehlender Parameter: 'output_dir'".to_string());
     }
 
-    let project_abs = match resolve_workspace_path(project_path_str) {
-        Ok(p) => p,
-        Err(e) => return CallToolResult::error(e),
-    };
+    let root_clean = resolve_workspace_path(".")?;
+    let output_dir = resolve_workspace_path(&opts.output_dir)?;
+    if output_dir == root_clean {
+        return Err("Export direkt in das Projekt-Root-Verzeichnis ist nicht erlaubt.".to_string());
+    }
+
+    let project_abs = resolve_workspace_path(&opts.project_path)?;
     let project = if project_abs.exists() {
         ProjectManifest::load_from(&project_abs)
     } else {
         None
     };
 
-    let entry_str = match args
-        .get("entry_chapter")
-        .and_then(|v| v.as_str())
+    let entry_str = opts
+        .entry_chapter
+        .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .or_else(|| project.as_ref().and_then(|p| p.start_chapter.clone()))
-    {
-        Some(e) => e,
-        None => {
-            return CallToolResult::error(
-                "Kein 'entry_chapter' angegeben und kein 'start_chapter' in project.json gefunden.",
-            );
-        }
-    };
+        .ok_or_else(|| {
+            "Kein 'entry_chapter' angegeben und kein 'start_chapter' in project.json gefunden."
+                .to_string()
+        })?;
 
-    let entry_abs = match resolve_workspace_path(&entry_str) {
-        Ok(p) => p,
-        Err(e) => return CallToolResult::error(e),
-    };
+    let entry_abs = resolve_workspace_path(&entry_str)?;
     if !entry_abs.exists() {
-        return CallToolResult::error(format!("Startkapitel '{}' nicht gefunden.", entry_str));
+        return Err(format!("Startkapitel '{}' nicht gefunden.", entry_str));
     }
 
-    if let Err(e) = fs::create_dir_all(&output_dir) {
-        return CallToolResult::error(format!("Konnte Export-Ordner '{}' nicht anlegen: {}", output_dir_str, e));
-    }
+    fs::create_dir_all(&output_dir)
+        .map_err(|e| format!("Konnte Export-Ordner '{}' nicht anlegen: {}", opts.output_dir, e))?;
 
     let mut total_bytes: u64 = 0;
     let mut chapters_copied: Vec<String> = Vec::new();
@@ -2136,14 +1942,10 @@ fn tool_export_bundle(args: &Value) -> CallToolResult {
         if !visited_chapters.insert(ch_abs.clone()) {
             continue;
         }
-        let content = match fs::read_to_string(&ch_abs) {
-            Ok(c) => c,
-            Err(e) => return CallToolResult::error(format!("Konnte Kapitel '{}' nicht lesen: {}", ch_abs.display(), e)),
-        };
-        let chapter: Chapter = match serde_json::from_str(&content) {
-            Ok(c) => c,
-            Err(e) => return CallToolResult::error(format!("Fehler beim Parsen von '{}': {}", ch_abs.display(), e)),
-        };
+        let content = fs::read_to_string(&ch_abs)
+            .map_err(|e| format!("Konnte Kapitel '{}' nicht lesen: {}", ch_abs.display(), e))?;
+        let chapter: Chapter = serde_json::from_str(&content)
+            .map_err(|e| format!("Fehler beim Parsen von '{}': {}", ch_abs.display(), e))?;
 
         if let Some(theme) = &chapter.theme
             && let Some(frame) = theme.character_frame_image.as_deref().filter(|s| !s.trim().is_empty())
@@ -2177,27 +1979,21 @@ fn tool_export_bundle(args: &Value) -> CallToolResult {
                     match resolve_workspace_path(chapter_path) {
                         Ok(next_abs) if next_abs.exists() => queue.push_back(next_abs),
                         Ok(_) => {}
-                        Err(e) => return CallToolResult::error(e),
+                        Err(e) => return Err(e),
                     }
                 }
                 _ => {}
             }
         }
 
-        match copy_rel_file(&ch_abs, &root_clean, &output_dir) {
-            Ok((rel, bytes)) => {
-                chapters_copied.push(rel);
-                total_bytes += bytes;
-            }
-            Err(e) => return CallToolResult::error(e),
-        }
+        let (rel, bytes) = copy_rel_file(&ch_abs, &root_clean, &output_dir)?;
+        chapters_copied.push(rel);
+        total_bytes += bytes;
     }
 
-    if include_project && project_abs.exists() {
-        match copy_rel_file(&project_abs, &root_clean, &output_dir) {
-            Ok((_, bytes)) => total_bytes += bytes,
-            Err(e) => return CallToolResult::error(e),
-        }
+    if opts.include_project && project_abs.exists() {
+        let (_, bytes) = copy_rel_file(&project_abs, &root_clean, &output_dir)?;
+        total_bytes += bytes;
     }
 
     let mut sorted_assets: Vec<String> = referenced_assets.into_iter().collect();
@@ -2207,20 +2003,16 @@ fn tool_export_bundle(args: &Value) -> CallToolResult {
     for asset in sorted_assets {
         match resolve_workspace_path(&asset) {
             Ok(asset_abs) if asset_abs.exists() && asset_abs.is_file() => {
-                match copy_rel_file(&asset_abs, &root_clean, &output_dir) {
-                    Ok((rel, bytes)) => {
-                        assets_copied.push(rel);
-                        total_bytes += bytes;
-                    }
-                    Err(e) => return CallToolResult::error(e),
-                }
+                let (rel, bytes) = copy_rel_file(&asset_abs, &root_clean, &output_dir)?;
+                assets_copied.push(rel);
+                total_bytes += bytes;
             }
             _ => missing_assets.push(asset),
         }
     }
 
     let mut executable_copied = false;
-    if include_executable
+    if opts.include_executable
         && let Ok(exe_path) = std::env::current_exe()
         && let Some(exe_name) = exe_path.file_name()
     {
@@ -2231,16 +2023,51 @@ fn tool_export_bundle(args: &Value) -> CallToolResult {
         }
     }
 
-    CallToolResult::json(&json!({
-        "success": true,
-        "output_dir": output_dir_str,
-        "entry_chapter": entry_str,
-        "chapters_copied": chapters_copied,
-        "assets_copied": assets_copied,
-        "missing_assets": missing_assets,
-        "executable_copied": executable_copied,
-        "total_bytes": total_bytes
-    }))
+    Ok(BundleExportReport {
+        output_dir: opts.output_dir.clone(),
+        entry_chapter: entry_str,
+        chapters_copied,
+        assets_copied,
+        missing_assets,
+        executable_copied,
+        total_bytes,
+    })
+}
+
+fn tool_export_bundle(args: &Value) -> CallToolResult {
+    let output_dir = match args.get("output_dir").and_then(|v| v.as_str()) {
+        Some(p) if !p.trim().is_empty() => p.to_string(),
+        _ => return CallToolResult::error("Fehlender Parameter: 'output_dir'"),
+    };
+    let opts = BundleExportOptions {
+        output_dir,
+        entry_chapter: args
+            .get("entry_chapter")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string),
+        project_path: args
+            .get("project_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("project.json")
+            .to_string(),
+        include_project: args.get("include_project").and_then(|v| v.as_bool()).unwrap_or(true),
+        include_executable: args.get("include_executable").and_then(|v| v.as_bool()).unwrap_or(false),
+    };
+
+    match export_bundle(&opts) {
+        Ok(report) => CallToolResult::json(&json!({
+            "success": true,
+            "output_dir": report.output_dir,
+            "entry_chapter": report.entry_chapter,
+            "chapters_copied": report.chapters_copied,
+            "assets_copied": report.assets_copied,
+            "missing_assets": report.missing_assets,
+            "executable_copied": report.executable_copied,
+            "total_bytes": report.total_bytes
+        })),
+        Err(e) => CallToolResult::error(e),
+    }
 }
 
 #[cfg(test)]

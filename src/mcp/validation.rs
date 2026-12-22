@@ -1,6 +1,6 @@
 use crate::models::{Action, Chapter, ProjectManifest};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +34,221 @@ pub struct ValidationResult {
     pub warnings_count: usize,
     pub issues: Vec<ValidationIssue>,
     pub stats: ChapterStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryLabelEntry {
+    pub name: String,
+    pub action_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryEdge {
+    pub label: Option<String>,
+    pub target_index: Option<usize>,
+    pub condition_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryNode {
+    pub kind: String,
+    pub action_index: usize,
+    pub summary: String,
+    pub outgoing_targets: Vec<StoryEdge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryEnding {
+    pub action_index: usize,
+    pub kind: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoryGraphAnalysis {
+    pub title: String,
+    pub total_actions: usize,
+    pub labels: Vec<StoryLabelEntry>,
+    pub nodes: Vec<StoryNode>,
+    pub unreachable_action_indices: Vec<usize>,
+    pub endings: Vec<StoryEnding>,
+}
+
+pub fn analyze_story_graph(chapter: &Chapter) -> StoryGraphAnalysis {
+    let mut label_map: HashMap<String, usize> = HashMap::new();
+    let mut labels = Vec::new();
+    for (idx, action) in chapter.actions.iter().enumerate() {
+        if let Action::Label { name } = action {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !label_map.contains_key(trimmed) {
+                label_map.insert(trimmed.to_string(), idx);
+                labels.push(StoryLabelEntry {
+                    name: trimmed.to_string(),
+                    action_index: idx,
+                });
+            }
+        }
+    }
+
+    let mut nodes = Vec::new();
+    for (idx, action) in chapter.actions.iter().enumerate() {
+        match action {
+            Action::Label { name } => nodes.push(StoryNode {
+                kind: "label".to_string(),
+                action_index: idx,
+                summary: format!("Label '{}'", name),
+                outgoing_targets: if idx + 1 < chapter.actions.len() {
+                    vec![StoryEdge {
+                        label: None,
+                        target_index: Some(idx + 1),
+                        condition_text: None,
+                    }]
+                } else {
+                    vec![]
+                },
+            }),
+            Action::Jump { target_label } => nodes.push(StoryNode {
+                kind: "jump".to_string(),
+                action_index: idx,
+                summary: format!("Jump -> '{}'", target_label),
+                outgoing_targets: vec![StoryEdge {
+                    label: Some(target_label.clone()),
+                    target_index: label_map.get(target_label.trim()).copied(),
+                    condition_text: None,
+                }],
+            }),
+            Action::Choice { question, options } => nodes.push(StoryNode {
+                kind: "choice".to_string(),
+                action_index: idx,
+                summary: format!("Choice: \"{}\"", question),
+                outgoing_targets: options
+                    .iter()
+                    .map(|opt| StoryEdge {
+                        label: Some(opt.target_label.clone()),
+                        target_index: label_map.get(opt.target_label.trim()).copied(),
+                        condition_text: Some(opt.text.clone()),
+                    })
+                    .collect(),
+            }),
+            Action::LoadChapter { chapter_path } => nodes.push(StoryNode {
+                kind: "load_chapter".to_string(),
+                action_index: idx,
+                summary: format!("LoadChapter '{}'", chapter_path),
+                outgoing_targets: vec![],
+            }),
+            Action::JumpIf { condition, target_label } => {
+                let mut outgoing = vec![StoryEdge {
+                    label: Some(target_label.clone()),
+                    target_index: label_map.get(target_label.trim()).copied(),
+                    condition_text: Some(format!(
+                        "{} {} {:?}",
+                        condition.var,
+                        condition.op.as_str(),
+                        condition.value
+                    )),
+                }];
+                if idx + 1 < chapter.actions.len() {
+                    outgoing.push(StoryEdge {
+                        label: None,
+                        target_index: Some(idx + 1),
+                        condition_text: Some("else".to_string()),
+                    });
+                }
+                nodes.push(StoryNode {
+                    kind: "jump_if".to_string(),
+                    action_index: idx,
+                    summary: format!(
+                        "JumpIf {} {} {:?} -> '{}'",
+                        condition.var,
+                        condition.op.as_str(),
+                        condition.value,
+                        target_label
+                    ),
+                    outgoing_targets: outgoing,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // Exact reachability BFS from action index 0
+    let mut reachable = HashSet::new();
+    let mut queue = VecDeque::new();
+    if !chapter.actions.is_empty() {
+        queue.push_back(0usize);
+    }
+    while let Some(idx) = queue.pop_front() {
+        if idx >= chapter.actions.len() || !reachable.insert(idx) {
+            continue;
+        }
+        match &chapter.actions[idx] {
+            Action::Jump { target_label } => {
+                if let Some(&target_idx) = label_map.get(target_label.trim()) {
+                    queue.push_back(target_idx);
+                }
+            }
+            Action::JumpIf { target_label, .. } => {
+                if let Some(&target_idx) = label_map.get(target_label.trim()) {
+                    queue.push_back(target_idx);
+                }
+                if idx + 1 < chapter.actions.len() {
+                    queue.push_back(idx + 1);
+                }
+            }
+            Action::Choice { options, .. } => {
+                for opt in options {
+                    if let Some(&target_idx) = label_map.get(opt.target_label.trim()) {
+                        queue.push_back(target_idx);
+                    }
+                }
+            }
+            Action::LoadChapter { .. } => {}
+            _ => {
+                if idx + 1 < chapter.actions.len() {
+                    queue.push_back(idx + 1);
+                }
+            }
+        }
+    }
+
+    let unreachable_action_indices: Vec<usize> = (0..chapter.actions.len())
+        .filter(|i| !reachable.contains(i))
+        .collect();
+
+    let mut endings = Vec::new();
+    for (idx, action) in chapter.actions.iter().enumerate() {
+        if !reachable.contains(&idx) {
+            continue;
+        }
+        match action {
+            Action::LoadChapter { chapter_path } => endings.push(StoryEnding {
+                action_index: idx,
+                kind: "load_chapter".to_string(),
+                description: format!("Übergang zu Folgekapitel '{}'", chapter_path),
+            }),
+            Action::Choice { options, .. } if options.is_empty() => endings.push(StoryEnding {
+                action_index: idx,
+                kind: "dead_end_choice".to_string(),
+                description: "Choice ohne auswählbare Optionen".to_string(),
+            }),
+            Action::Jump { .. } | Action::Choice { .. } => {}
+            _ if idx + 1 == chapter.actions.len() => endings.push(StoryEnding {
+                action_index: idx,
+                kind: "chapter_end".to_string(),
+                description: "Ende des Kapitels".to_string(),
+            }),
+            _ => {}
+        }
+    }
+
+    StoryGraphAnalysis {
+        title: chapter.title.clone(),
+        total_actions: chapter.actions.len(),
+        labels,
+        nodes,
+        unreachable_action_indices,
+        endings,
+    }
 }
 
 pub fn validate_chapter_data(chapter: &Chapter, base_dir: Option<&Path>) -> ValidationResult {
@@ -924,5 +1139,62 @@ mod tests {
         let res = validate_chapter_data(&chapter, None);
         assert!(res.valid);
         assert_eq!(res.warnings_count, 2);
+    }
+
+    #[test]
+    fn test_analyze_story_graph_branches_endings_and_unreachable() {
+        use crate::models::{ChoiceOption, CompareOp, Condition, VarValue};
+
+        let chapter = Chapter {
+            title: "GraphTest".to_string(),
+            theme: None,
+            actions: vec![
+                Action::JumpIf {
+                    condition: Condition {
+                        var: "flag".to_string(),
+                        op: CompareOp::Eq,
+                        value: VarValue::Bool(true),
+                    },
+                    target_label: "alt".to_string(),
+                },
+                Action::Choice {
+                    question: "Wohin?".to_string(),
+                    options: vec![ChoiceOption {
+                        text: "Weiter".to_string(),
+                        target_label: "next_ch".to_string(),
+                        condition: None,
+                    }],
+                },
+                Action::Dialogue {
+                    speaker_name: None,
+                    text: "Unerreichbar".to_string(),
+                    audio_path: None,
+                },
+                Action::Label { name: "alt".to_string() },
+                Action::Dialogue {
+                    speaker_name: None,
+                    text: "Alternativ".to_string(),
+                    audio_path: None,
+                },
+                Action::Jump { target_label: "end".to_string() },
+                Action::Label { name: "next_ch".to_string() },
+                Action::LoadChapter { chapter_path: "ch2.json".to_string() },
+                Action::Label { name: "end".to_string() },
+                Action::Dialogue {
+                    speaker_name: None,
+                    text: "Fertig".to_string(),
+                    audio_path: None,
+                },
+            ],
+        };
+
+        let graph = analyze_story_graph(&chapter);
+        assert_eq!(graph.labels.len(), 3);
+        assert_eq!(graph.unreachable_action_indices, vec![2]);
+        assert_eq!(graph.endings.len(), 2);
+        assert!(graph.endings.iter().any(|e| e.kind == "load_chapter" && e.action_index == 7));
+        assert!(graph.endings.iter().any(|e| e.kind == "chapter_end" && e.action_index == 9));
+        let jump_if_node = graph.nodes.iter().find(|n| n.kind == "jump_if").unwrap();
+        assert_eq!(jump_if_node.outgoing_targets.len(), 2);
     }
 }
